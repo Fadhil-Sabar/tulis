@@ -76,6 +76,7 @@ class EditorActivity : Activity() {
         private const val REQ_EXPORT = 7001
         private const val REQ_EXPORT_DIR = 7002
         private const val REQ_IMAGE = 7003
+        private const val KEY_PENDING_IMAGE = "pending_image_uri"
     }
 
     private lateinit var repo: NotebookRepository
@@ -262,6 +263,12 @@ class EditorActivity : Activity() {
             canvasView.post {
                 canvasView.scrollToPage(currentMeta.lastPage)
             }
+        }
+
+        savedInstanceState?.getString(KEY_PENDING_IMAGE)?.let { saved ->
+            val uri = android.net.Uri.parse(saved)
+            pendingImageUri = uri
+            insertImageFromUri(uri)
         }
     }
 
@@ -4165,6 +4172,7 @@ class EditorActivity : Activity() {
 
     private var pendingExport: ExportOptions? = null
     private var exportCancel: java.util.concurrent.atomic.AtomicBoolean? = null
+    private var pendingImageUri: android.net.Uri? = null
 
     private fun startExport(opts: ExportOptions) {
         val m = meta ?: return
@@ -4203,18 +4211,7 @@ class EditorActivity : Activity() {
         if (requestCode == REQ_IMAGE) {
             val uri = data?.data
             if (resultCode != RESULT_OK || uri == null) return
-            Toast.makeText(this, "Memuat gambar…", Toast.LENGTH_SHORT).show()
-            repo.importImageAsync(notebookId, uri) { imp, err ->
-                if (isFinishing || isDestroyed) return@importImageAsync
-                if (imp != null) {
-                    applyToolSelection(Tool.SELECT)
-                    if (!canvasView.insertImage(imp.name, imp.width, imp.height)) {
-                        Toast.makeText(this, "Gagal menyisipkan gambar", Toast.LENGTH_SHORT).show()
-                    }
-                } else {
-                    Toast.makeText(this, err ?: "Gagal memuat gambar", Toast.LENGTH_SHORT).show()
-                }
-            }
+            insertImageFromUri(uri)
             return
         }
         if (requestCode != REQ_EXPORT && requestCode != REQ_EXPORT_DIR) return
@@ -4223,6 +4220,22 @@ class EditorActivity : Activity() {
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null || opts == null) return
         if (requestCode == REQ_EXPORT_DIR) runExportPngDir(uri, opts) else runExport(uri, opts)
+    }
+
+    private fun insertImageFromUri(uri: android.net.Uri) {
+        Toast.makeText(this, "Memuat gambar…", Toast.LENGTH_SHORT).show()
+        repo.importImageAsync(notebookId, uri) { imp, err ->
+            if (isFinishing || isDestroyed) return@importImageAsync
+            if (imp != null && pendingImageUri == uri) pendingImageUri = null
+            if (imp != null) {
+                applyToolSelection(Tool.SELECT)
+                if (!canvasView.insertImage(imp.name, imp.width, imp.height)) {
+                    Toast.makeText(this, "Gagal menyisipkan gambar", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                Toast.makeText(this, err ?: "Gagal memuat gambar", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun exportSnapshots(m: NotebookMeta): Pair<Map<Int, PageContent>, PageContent?>? {
@@ -4580,6 +4593,11 @@ class EditorActivity : Activity() {
     override fun onBackPressed() {
         flushAutosave(immediateThumb = true)
         super.onBackPressed()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingImageUri?.let { outState.putString(KEY_PENDING_IMAGE, it.toString()) }
     }
 
     override fun onPause() {

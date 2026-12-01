@@ -4,6 +4,9 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 
 ## [Unreleased]
 
+### Diperbaiki
+- Sisipkan gambar tidak lagi gagal pada berkas yang hanya bisa dibaca sekali, foto berukuran sangat besar, atau halaman yang belum dimuat.
+
 ## [0.4.0] - 2026-11-25
 
 ### Ditambahkan

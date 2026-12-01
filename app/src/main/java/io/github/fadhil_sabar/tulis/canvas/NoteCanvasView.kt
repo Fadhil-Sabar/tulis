@@ -650,9 +650,17 @@ class NoteCanvasView @JvmOverloads constructor(
         val s = canvasLayer.stack
         val page: PageContent
         val pageOffsetY: Float
+        var attachedPage = false
         if (s != null) {
             val visIdx = visiblePageIndex()
-            page = s.get(visIdx) ?: return false
+            val resident = s.get(visIdx)
+            if (resident != null) {
+                page = resident
+            } else {
+                page = PageContent()
+                s.attach(visIdx, page)
+                attachedPage = true
+            }
             pageOffsetY = s.offsetY(visIdx)
         } else {
             page = canvasLayer.page ?: return false
@@ -704,6 +712,9 @@ class NoteCanvasView @JvmOverloads constructor(
         page.addImage(item)
         selPage = page
         selImages.add(item)
+        if (attachedPage) {
+            canvasLayer.invalidateContent(page)
+        }
         invalidatePages()
         invalidate()
         listener?.onContentChanged()
