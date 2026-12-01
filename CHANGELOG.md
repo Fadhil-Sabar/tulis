@@ -4,6 +4,8 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-01
+
 ### Diperbaiki
 - Sisipkan gambar tidak lagi gagal pada berkas yang hanya bisa dibaca sekali, foto berukuran sangat besar, atau halaman yang belum dimuat.
 
@@ -58,7 +60,9 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 - Publikasi catatan sebagai `.md` dan PNG ke vault, ganti nama catatan, penyelesaian konflik
 - Pulihkan notebook dari vault dan hapus dari vault
 
-[Unreleased]: https://github.com/Fadhil-Sabar/tulis/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Fadhil-Sabar/tulis/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Fadhil-Sabar/tulis/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/Fadhil-Sabar/tulis/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Fadhil-Sabar/tulis/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Fadhil-Sabar/tulis/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Fadhil-Sabar/tulis/releases/tag/v0.1.0
