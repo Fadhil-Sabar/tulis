@@ -122,6 +122,8 @@ class EditorActivity : Activity() {
     private var phoneSwitchBtn: FrameLayout? = null
     private var phoneSwitchKnob: View? = null
     private var tabletStrokePreview: View? = null
+    private var tabletSelectChips: SelectFilterChips? = null
+    private var phoneSelectChips: SelectFilterChips? = null
     private var tabletSideTitle: TextView? = null
     private var tabletSidePanelStrip: View? = null
     private var tabletSidePanelFull: View? = null
@@ -1614,7 +1616,11 @@ class EditorActivity : Activity() {
             itemContainer.addView(dot, dotLp)
 
             itemContainer.setOnClickListener {
-                applyToolSelection(t)
+                if (activeTool == t && t == Tool.SELECT) {
+                    showSelectFilterPopover(it)
+                } else {
+                    applyToolSelection(t)
+                }
             }
 
             toolButtons[t] = itemContainer
@@ -2071,6 +2077,15 @@ class EditorActivity : Activity() {
 
         fullPanel.addView(headerRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        val selectChips = newSelectFilterChips().apply {
+            visibility = if (activeTool == Tool.SELECT) View.VISIBLE else View.GONE
+        }
+        tabletSelectChips = selectChips
+        fullPanel.addView(selectChips, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(4f)
+            bottomMargin = dp(10f)
+        })
+
         val wavy = WavyPreviewView(this).apply {
             strokeColor = getColorForTool(activeTool)
             strokeWidthWorld = activeStrokeWidth
@@ -2501,6 +2516,10 @@ class EditorActivity : Activity() {
 
     private fun updateTabletSidePanel() {
         tabletSideTitle?.text = getToolName(activeTool)
+        tabletSelectChips?.let { chips ->
+            chips.refresh { isSelectFilterOn(it) }
+            chips.visibility = if (activeTool == Tool.SELECT) View.VISIBLE else View.GONE
+        }
         val currentC = getColorForTool(activeTool)
         val currentW = getWidthForTool(activeTool)
 
@@ -2722,6 +2741,8 @@ class EditorActivity : Activity() {
                 if (activeTool == t) {
                     if (isBrushTool(t)) {
                         showToolOptionsPopover(it, t)
+                    } else if (t == Tool.SELECT) {
+                        showSelectFilterPopover(it)
                     }
                 } else {
                     applyToolSelection(t)
@@ -2863,6 +2884,14 @@ class EditorActivity : Activity() {
                     setStroke(dp(2f), Palette.INK)
                 }
                 dot.background = dotBg
+            } else if (toolType == Tool.SELECT && !canvasView.selectFilterFull) {
+                dot.visibility = View.VISIBLE
+                val dotBg = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Palette.ORANGE)
+                    setStroke(dp(2f), Palette.INK)
+                }
+                dot.background = dotBg
             } else {
                 dot.visibility = View.GONE
             }
@@ -2891,6 +2920,14 @@ class EditorActivity : Activity() {
         }
         private val arrowPath = Path()
         var arrowCenterX: Float = 0f
+        var arrowAtBottom: Boolean = true
+            set(value) {
+                if (field != value) {
+                    field = value
+                    requestLayout()
+                    invalidate()
+                }
+            }
 
         init {
             setWillNotDraw(false)
@@ -2899,7 +2936,11 @@ class EditorActivity : Activity() {
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
             val arrowH = 10f * resources.displayMetrics.density
-            bgDrawable.setBounds(0, 0, w, (h - arrowH).toInt())
+            if (arrowAtBottom) {
+                bgDrawable.setBounds(0, 0, w, (h - arrowH).toInt())
+            } else {
+                bgDrawable.setBounds(0, arrowH.toInt(), w, h)
+            }
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -2911,14 +2952,25 @@ class EditorActivity : Activity() {
 
             val cx = arrowCenterX.coerceIn(arrowW, width.toFloat() - arrowW)
             arrowPath.reset()
-            arrowPath.moveTo(cx - arrowW * 0.5f, cardBottom - 1f)
-            arrowPath.lineTo(cx, height.toFloat() - 1f)
-            arrowPath.lineTo(cx + arrowW * 0.5f, cardBottom - 1f)
-            arrowPath.close()
+            if (arrowAtBottom) {
+                arrowPath.moveTo(cx - arrowW * 0.5f, cardBottom - 1f)
+                arrowPath.lineTo(cx, height.toFloat() - 1f)
+                arrowPath.lineTo(cx + arrowW * 0.5f, cardBottom - 1f)
+                arrowPath.close()
 
-            canvas.drawPath(arrowPath, arrowFillPaint)
-            canvas.drawLine(cx - arrowW * 0.5f, cardBottom - 1f, cx, height.toFloat() - 1f, arrowStrokePaint)
-            canvas.drawLine(cx, height.toFloat() - 1f, cx + arrowW * 0.5f, cardBottom - 1f, arrowStrokePaint)
+                canvas.drawPath(arrowPath, arrowFillPaint)
+                canvas.drawLine(cx - arrowW * 0.5f, cardBottom - 1f, cx, height.toFloat() - 1f, arrowStrokePaint)
+                canvas.drawLine(cx, height.toFloat() - 1f, cx + arrowW * 0.5f, cardBottom - 1f, arrowStrokePaint)
+            } else {
+                arrowPath.moveTo(cx - arrowW * 0.5f, arrowH + 1f)
+                arrowPath.lineTo(cx, 1f)
+                arrowPath.lineTo(cx + arrowW * 0.5f, arrowH + 1f)
+                arrowPath.close()
+
+                canvas.drawPath(arrowPath, arrowFillPaint)
+                canvas.drawLine(cx - arrowW * 0.5f, arrowH + 1f, cx, 1f, arrowStrokePaint)
+                canvas.drawLine(cx, 1f, cx + arrowW * 0.5f, arrowH + 1f, arrowStrokePaint)
+            }
 
             super.onDraw(canvas)
         }
@@ -3468,7 +3520,140 @@ class EditorActivity : Activity() {
             topMargin = dp(8f)
         })
 
-        val maxAllowedW = dp(520f)
+        showAnchoredPopover(cardView, anchor, 520f)
+    }
+
+    private class SelectFilterChips(context: Context) : LinearLayout(context) {
+        private val chips = ArrayList<Pair<Int, FrameLayout>>()
+        private val dpUnit = context.resources.displayMetrics.density
+        var onToggle: ((Int) -> Unit)? = null
+
+        private fun dp(v: Float): Int = (v * dpUnit).toInt()
+
+        init {
+            orientation = VERTICAL
+            gravity = Gravity.START
+            val items = listOf(
+                Triple(0, "Tulisan", Icon.PEN),
+                Triple(1, "Teks", Icon.TEXT),
+                Triple(2, "Gambar", Icon.IMAGE)
+            )
+            for ((kind, label, ic) in items) {
+                val chip = FrameLayout(context).apply {
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = label
+                    setOnClickListener { onToggle?.invoke(kind) }
+                }
+                val inner = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    isClickable = false
+                    isFocusable = false
+                    setPadding(dp(12f), 0, dp(16f), 0)
+                }
+                val iconV = IconView(context).apply {
+                    showSelection = false
+                    isClickable = false
+                    isFocusable = false
+                    icon = ic
+                    tint = Palette.INK
+                    strokeWidthDp = 2f
+                    contentDescription = label
+                }
+                inner.addView(iconV, LinearLayout.LayoutParams(dp(18f), dp(18f)).apply {
+                    marginEnd = dp(6f)
+                })
+                val labelView = TextView(context).apply {
+                    text = label
+                    setTextColor(Palette.INK)
+                    textSize = 17f
+                    typeface = Fonts.ui(context)
+                }
+                inner.addView(labelView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                chip.addView(inner, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER
+                ))
+                addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40f)).apply {
+                    if (kind > 0) topMargin = dp(6f)
+                })
+                chips.add(Pair(kind, chip))
+            }
+        }
+
+        fun refresh(onOf: (Int) -> Boolean) {
+            for ((kind, chip) in chips) {
+                val on = onOf(kind)
+                chip.background = SketchDrawable(
+                    fill = if (on) Palette.YELLOW else Palette.CARD,
+                    stroke = Palette.INK,
+                    variant = 5
+                )
+                chip.alpha = if (on) 1f else 0.55f
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    chip.stateDescription = if (on) "aktif" else "nonaktif"
+                }
+            }
+        }
+    }
+
+    private fun isSelectFilterOn(kind: Int): Boolean = when (kind) {
+        0 -> canvasView.selectStrokes
+        1 -> canvasView.selectTexts
+        else -> canvasView.selectImages
+    }
+
+    private fun refreshSelectChips() {
+        phoneSelectChips?.refresh { isSelectFilterOn(it) }
+        tabletSelectChips?.refresh { isSelectFilterOn(it) }
+    }
+
+    private fun toggleSelectFilter(kind: Int) {
+        val strokes = if (kind == 0) !canvasView.selectStrokes else canvasView.selectStrokes
+        val texts = if (kind == 1) !canvasView.selectTexts else canvasView.selectTexts
+        val images = if (kind == 2) !canvasView.selectImages else canvasView.selectImages
+        if (!strokes && !texts && !images) return
+        canvasView.setSelectFilters(strokes, texts, images)
+        refreshSelectChips()
+        syncToolDots()
+    }
+
+    private fun newSelectFilterChips(): SelectFilterChips {
+        val chips = SelectFilterChips(this)
+        chips.onToggle = { toggleSelectFilter(it) }
+        chips.refresh { isSelectFilterOn(it) }
+        return chips
+    }
+
+    private fun showSelectFilterPopover(anchor: View) {
+        optionsPopup?.dismiss()
+
+        val cardView = PopoverCardView(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18f), dp(16f), dp(18f), dp(20f))
+        }
+
+        val label = TextView(this).apply {
+            text = "Pilih objek"
+            setTextColor(Palette.INK_SOFT)
+            textSize = 16f
+            typeface = Fonts.ui(context)
+        }
+        cardView.addView(label, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8f)
+        })
+
+        val chips = newSelectFilterChips()
+        phoneSelectChips = chips
+        cardView.addView(chips, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        showAnchoredPopover(cardView, anchor, 320f)
+    }
+
+    private fun showAnchoredPopover(cardView: PopoverCardView, anchor: View, maxWidthDp: Float) {
+        val maxAllowedW = dp(maxWidthDp)
         val availableW = (rootLayout.width - dp(24f)).coerceAtLeast(dp(200f))
         val targetW = Math.min(availableW, maxAllowedW)
 
@@ -3482,6 +3667,7 @@ class EditorActivity : Activity() {
             setOnDismissListener {
                 phoneSwitchBtn = null
                 phoneSwitchKnob = null
+                phoneSelectChips = null
                 optionsPopup = null
             }
         }
@@ -3503,7 +3689,15 @@ class EditorActivity : Activity() {
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         )
         val popH = cardView.measuredHeight
-        val y = anchorLoc[1] - rootLoc[1] - popH - dp(6f)
+        val anchorTop = anchorLoc[1] - rootLoc[1]
+        val aboveY = anchorTop - popH - dp(6f)
+        val y = if (aboveY < dp(12f)) {
+            cardView.arrowAtBottom = false
+            (anchorTop + anchor.height + dp(6f))
+                .coerceAtMost((rootLayout.height - popH - dp(12f)).coerceAtLeast(dp(12f)))
+        } else {
+            aboveY
+        }
 
         popup.showAtLocation(rootLayout, Gravity.NO_GRAVITY, popupLeft, rootLoc[1] + y)
     }

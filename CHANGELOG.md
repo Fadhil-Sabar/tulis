@@ -4,6 +4,13 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 
 ## [Unreleased]
 
+### Ditambahkan
+- Filter objek untuk alat Pilih: Tulisan, Teks, dan Gambar bisa dinyalakan atau dimatikan lewat ketuk ulang tombol Pilih di ponsel dan tablet, atau lewat panel samping tablet. Minimal satu filter selalu aktif.
+- Ketuk diam pada tumpukan objek saat seleksi aktif memindahkan seleksi ke objek berikutnya di bawahnya.
+
+### Diperbaiki
+- Laso kecil di atas gambar tidak lagi ikut memilih gambar tersebut; gambar baru terpilih jika laso melingkupi minimal tiga dari empat sudutnya, termasuk gambar yang diputar.
+
 ## [0.4.1] - 2026-12-01
 
 ### Diperbaiki

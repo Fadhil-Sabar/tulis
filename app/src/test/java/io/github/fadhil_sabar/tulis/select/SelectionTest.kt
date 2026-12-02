@@ -308,4 +308,69 @@ class SelectionTest {
         assertArrayEquals(floatArrayOf(40f, 0f), SelectionMath.snapRotation(40f, 3f), 1e-4f)
         assertArrayEquals(floatArrayOf(0f, 2f), SelectionMath.snapRotation(2f, 0f), 1e-4f)
     }
+
+    @Test
+    fun rectCornersFollowCenterSizeAndRotation() {
+        assertArrayEquals(
+            floatArrayOf(0f, 0f, 100f, 0f, 100f, 100f, 0f, 100f),
+            Lasso.rectCorners(50f, 50f, 100f, 100f, 0f),
+            1e-4f
+        )
+        assertArrayEquals(
+            floatArrayOf(100f, 0f, 100f, 100f, 0f, 100f, 0f, 0f),
+            Lasso.rectCorners(50f, 50f, 100f, 100f, 90f),
+            1e-4f
+        )
+    }
+
+    @Test
+    fun smallLassoInImageCenterDoesNotSelectImage() {
+        val tinyLasso = floatArrayOf(40f, 40f, 60f, 40f, 60f, 60f, 40f, 60f)
+
+        assertEquals(0, Lasso.cornersInside(tinyLasso, 0f, 0f, 200f, 200f, 0f))
+        assertFalse(Lasso.selectsRotatedRect(tinyLasso, 0f, 0f, 200f, 200f, 0f))
+
+        assertEquals(0, Lasso.cornersInside(tinyLasso, 0f, 0f, 200f, 200f, 30f))
+        assertFalse(Lasso.selectsRotatedRect(tinyLasso, 0f, 0f, 200f, 200f, 30f))
+    }
+
+    @Test
+    fun lassoNeedsAtLeastThreeCornersOfImage() {
+        val twoCorners = floatArrayOf(-10f, -10f, 110f, -10f, 110f, 60f, -10f, 60f)
+        assertEquals(2, Lasso.cornersInside(twoCorners, 50f, 50f, 100f, 100f, 0f))
+        assertFalse(Lasso.selectsRotatedRect(twoCorners, 50f, 50f, 100f, 100f, 0f))
+
+        val threeCorners = floatArrayOf(-15f, -10f, 110f, -10f, 110f, 115f)
+        assertEquals(3, Lasso.cornersInside(threeCorners, 50f, 50f, 100f, 100f, 0f))
+        assertTrue(Lasso.selectsRotatedRect(threeCorners, 50f, 50f, 100f, 100f, 0f))
+        assertFalse(Lasso.selectsRotatedRect(threeCorners, 50f, 50f, 100f, 100f, 0f, minCorners = 4))
+
+        val fourCorners = floatArrayOf(-10f, -10f, 110f, -10f, 110f, 110f, -10f, 110f)
+        assertEquals(4, Lasso.cornersInside(fourCorners, 50f, 50f, 100f, 100f, 0f))
+        assertTrue(Lasso.selectsRotatedRect(fourCorners, 50f, 50f, 100f, 100f, 0f))
+        assertTrue(Lasso.selectsRotatedRect(fourCorners, 50f, 50f, 100f, 100f, 0f, minCorners = 4))
+    }
+
+    @Test
+    fun rotatedImageSelectsOnlyWhenLassoCoversRotatedCorners() {
+        val wide = floatArrayOf(-30f, -30f, 130f, -30f, 130f, 130f, -30f, 130f)
+        assertTrue(Lasso.selectsRotatedRect(wide, 50f, 50f, 100f, 100f, 45f))
+        assertTrue(Lasso.selectsRotatedRect(wide, 50f, 50f, 100f, 100f, 90f))
+
+        val topHalf = floatArrayOf(-10f, -10f, 110f, -10f, 110f, 30f, -10f, 30f)
+        assertEquals(2, Lasso.cornersInside(topHalf, 50f, 50f, 100f, 100f, 90f))
+        assertFalse(Lasso.selectsRotatedRect(topHalf, 50f, 50f, 100f, 100f, 90f))
+
+        assertFalse(Lasso.selectsRotatedRect(floatArrayOf(0f, 0f, 10f, 0f), 50f, 50f, 100f, 100f, 0f))
+    }
+
+    @Test
+    fun nextSlotCyclesThroughOverlappingObjects() {
+        assertEquals(1, SelectionMath.nextSlot(0, 3))
+        assertEquals(2, SelectionMath.nextSlot(1, 3))
+        assertEquals(0, SelectionMath.nextSlot(2, 3))
+        assertEquals(0, SelectionMath.nextSlot(-1, 3))
+        assertEquals(0, SelectionMath.nextSlot(5, 3))
+        assertEquals(-1, SelectionMath.nextSlot(0, 0))
+    }
 }

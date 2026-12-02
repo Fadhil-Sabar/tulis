@@ -1,5 +1,9 @@
 package io.github.fadhil_sabar.tulis.select
 
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
 object Lasso {
     fun contains(poly: FloatArray, x: Float, y: Float): Boolean {
         val n = poly.size / 2
@@ -47,6 +51,45 @@ object Lasso {
             }
         }
         return insideCount.toFloat() / count.toFloat()
+    }
+
+    fun rectCorners(cx: Float, cy: Float, w: Float, h: Float, rotationDeg: Float): FloatArray {
+        val hw = abs(w) * 0.5f
+        val hh = abs(h) * 0.5f
+        val rad = Math.toRadians(rotationDeg.toDouble())
+        val c = cos(rad).toFloat()
+        val s = sin(rad).toFloat()
+        val xs = floatArrayOf(-hw, hw, hw, -hw)
+        val ys = floatArrayOf(-hh, -hh, hh, hh)
+        val out = FloatArray(8)
+        for (i in 0 until 4) {
+            out[i * 2] = cx + xs[i] * c - ys[i] * s
+            out[i * 2 + 1] = cy + xs[i] * s + ys[i] * c
+        }
+        return out
+    }
+
+    fun cornersInside(poly: FloatArray, cx: Float, cy: Float, w: Float, h: Float, rotationDeg: Float): Int {
+        if (poly.size / 2 < 3) return 0
+        val corners = rectCorners(cx, cy, w, h, rotationDeg)
+        var inside = 0
+        for (i in 0 until 4) {
+            if (contains(poly, corners[i * 2], corners[i * 2 + 1])) inside++
+        }
+        return inside
+    }
+
+    fun selectsRotatedRect(
+        poly: FloatArray,
+        cx: Float,
+        cy: Float,
+        w: Float,
+        h: Float,
+        rotationDeg: Float,
+        minCorners: Int = 3
+    ): Boolean {
+        if (poly.size / 2 < 3) return false
+        return cornersInside(poly, cx, cy, w, h, rotationDeg) >= minCorners
     }
 
     fun selects(poly: FloatArray, pts: FloatArray, threshold: Float = 0.6f): Boolean {

@@ -52,6 +52,10 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.round
 
+private const val TAP_KIND_TEXT = 0
+private const val TAP_KIND_STROKE = 1
+private const val TAP_KIND_IMAGE = 2
+
 class NoteCanvasView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
@@ -236,6 +240,15 @@ class NoteCanvasView @JvmOverloads constructor(
         color = Palette.INK_SOFT
         strokeWidth = 1.5f * density
     }
+
+    var selectStrokes = true
+        private set
+    var selectTexts = true
+        private set
+    var selectImages = true
+        private set
+    private val tapCandKind = ArrayList<Int>()
+    private val tapCandIndex = ArrayList<Int>()
 
     private var selPage: PageContent? = null
     private val selStrokes = ArrayList<StrokeItem>()
@@ -2376,6 +2389,93 @@ class NoteCanvasView @JvmOverloads constructor(
         }
     }
 
+    private fun collectTapCandidates(page: PageContent, lx: Float, ly: Float, radiusWorld: Float) {
+        tapCandKind.clear()
+        tapCandIndex.clear()
+        if (selectTexts) {
+            val texts = page.texts
+            for (i in texts.indices.reversed()) {
+                texts[i].worldBounds(tmpRectF)
+                if (tmpRectF.contains(lx, ly)) {
+                    tapCandKind.add(TAP_KIND_TEXT)
+                    tapCandIndex.add(i)
+                }
+            }
+        }
+        if (selectStrokes) {
+            val strokes = page.strokes
+            for (i in strokes.indices.reversed()) {
+                val item = strokes[i]
+                if (item.brushKind != BrushKind.HIGHLIGHTER && item.hitTest(lx, ly, radiusWorld)) {
+                    tapCandKind.add(TAP_KIND_STROKE)
+                    tapCandIndex.add(i)
+                }
+            }
+            for (i in strokes.indices.reversed()) {
+                val item = strokes[i]
+                if (item.brushKind == BrushKind.HIGHLIGHTER && item.hitTest(lx, ly, radiusWorld)) {
+                    tapCandKind.add(TAP_KIND_STROKE)
+                    tapCandIndex.add(i)
+                }
+            }
+        }
+        if (selectImages) {
+            val images = page.images
+            for (i in images.indices.reversed()) {
+                if (images[i].hitTest(lx, ly)) {
+                    tapCandKind.add(TAP_KIND_IMAGE)
+                    tapCandIndex.add(i)
+                }
+            }
+        }
+    }
+
+    private fun applyTapCandidate(page: PageContent, slot: Int) {
+        selStrokes.clear()
+        selTexts.clear()
+        selImages.clear()
+        if (slot in tapCandKind.indices) {
+            val idx = tapCandIndex[slot]
+            when (tapCandKind[slot]) {
+                TAP_KIND_TEXT -> if (idx in page.texts.indices) selTexts.add(page.texts[idx])
+                TAP_KIND_STROKE -> if (idx in page.strokes.indices) selStrokes.add(page.strokes[idx])
+                else -> if (idx in page.images.indices) selImages.add(page.images[idx])
+            }
+        }
+        selPage = if (selStrokes.isEmpty() && selTexts.isEmpty() && selImages.isEmpty()) null else page
+    }
+
+    private fun currentSelectionSlot(page: PageContent): Int {
+        if (selStrokes.size + selTexts.size + selImages.size != 1) return -1
+        for (i in tapCandKind.indices) {
+            val idx = tapCandIndex[i]
+            val matches = when (tapCandKind[i]) {
+                TAP_KIND_TEXT -> selTexts.size == 1 && idx in page.texts.indices && page.texts[idx] === selTexts[0]
+                TAP_KIND_STROKE -> selStrokes.size == 1 && idx in page.strokes.indices && page.strokes[idx] === selStrokes[0]
+                else -> selImages.size == 1 && idx in page.images.indices && page.images[idx] === selImages[0]
+            }
+            if (matches) return i
+        }
+        return -1
+    }
+
+    private fun pageOffsetYFor(page: PageContent): Float? {
+        val s = canvasLayer.stack ?: return 0f
+        val idx = s.indexOf(page)
+        if (idx < 0) return null
+        return s.offsetY(idx)
+    }
+
+    private fun cycleSelectionAt(page: PageContent, sx: Float, sy: Float) {
+        val offsetY = pageOffsetYFor(page) ?: return
+        screenToWorld(sx, sy, tmpPoints)
+        val radiusWorld = (eraseHitRadiusDp * density) / viewport.scale
+        collectTapCandidates(page, tmpPoints[0], tmpPoints[1] - offsetY, radiusWorld)
+        if (tapCandKind.size < 2) return
+        applyTapCandidate(page, SelectionMath.nextSlot(currentSelectionSlot(page), tapCandKind.size))
+        invalidate()
+    }
+
     private fun finishLasso(sx: Float, sy: Float) {
         val page = lassoPage
         if (page == null) {
@@ -2410,43 +2510,9 @@ class NoteCanvasView @JvmOverloads constructor(
             val lx = tmpPoints[0]
             val ly = tmpPoints[1] - lassoPageOffsetY
             val radiusWorld = (eraseHitRadiusDp * density) / viewport.scale
-            val hitText = hitTestTextInPage(page, lx, ly)
-            if (hitText != null) {
-                selPage = page
-                selTexts.add(hitText)
-            } else {
-                var hitStroke: StrokeItem? = null
-                val strokes = page.strokes
-                for (i in strokes.indices.reversed()) {
-                    val item = strokes[i]
-                    if (item.brushKind != BrushKind.HIGHLIGHTER && item.hitTest(lx, ly, radiusWorld)) {
-                        hitStroke = item
-                        break
-                    }
-                }
-                if (hitStroke == null) {
-                    for (i in strokes.indices.reversed()) {
-                        val item = strokes[i]
-                        if (item.brushKind == BrushKind.HIGHLIGHTER && item.hitTest(lx, ly, radiusWorld)) {
-                            hitStroke = item
-                            break
-                        }
-                    }
-                }
-                if (hitStroke != null) {
-                    selPage = page
-                    selStrokes.add(hitStroke)
-                } else {
-                    val images = page.images
-                    for (i in images.indices.reversed()) {
-                        val img = images[i]
-                        if (img.hitTest(lx, ly)) {
-                            selPage = page
-                            selImages.add(img)
-                            break
-                        }
-                    }
-                }
+            collectTapCandidates(page, lx, ly, radiusWorld)
+            if (tapCandKind.isNotEmpty()) {
+                applyTapCandidate(page, 0)
             }
         } else {
             if (hypot((sx - lassoLastSx).toDouble(), (sy - lassoLastSy).toDouble()) > lassoPointStepDp * density) {
@@ -2455,26 +2521,32 @@ class NoteCanvasView @JvmOverloads constructor(
             }
             if (lassoCount >= 6) {
                 val poly = lassoBuffer.copyOf(lassoCount)
-                val strokes = page.strokes
-                for (i in 0 until strokes.size) {
-                    val item = strokes[i]
-                    if (Lasso.selects(poly, item.worldPoints(), 0.6f)) {
-                        selStrokes.add(item)
+                if (selectStrokes) {
+                    val strokes = page.strokes
+                    for (i in 0 until strokes.size) {
+                        val item = strokes[i]
+                        if (Lasso.selects(poly, item.worldPoints(), 0.6f)) {
+                            selStrokes.add(item)
+                        }
                     }
                 }
-                val texts = page.texts
-                for (i in 0 until texts.size) {
-                    val text = texts[i]
-                    text.worldBounds(tmpRectF)
-                    if (Lasso.contains(poly, tmpRectF.centerX(), tmpRectF.centerY())) {
-                        selTexts.add(text)
+                if (selectTexts) {
+                    val texts = page.texts
+                    for (i in 0 until texts.size) {
+                        val text = texts[i]
+                        text.worldBounds(tmpRectF)
+                        if (Lasso.contains(poly, tmpRectF.centerX(), tmpRectF.centerY())) {
+                            selTexts.add(text)
+                        }
                     }
                 }
-                val images = page.images
-                for (i in 0 until images.size) {
-                    val img = images[i]
-                    if (Lasso.contains(poly, img.cx, img.cy)) {
-                        selImages.add(img)
+                if (selectImages) {
+                    val images = page.images
+                    for (i in 0 until images.size) {
+                        val img = images[i]
+                        if (Lasso.selectsRotatedRect(poly, img.cx, img.cy, img.w, img.h, img.rotationDeg)) {
+                            selImages.add(img)
+                        }
                     }
                 }
                 if (selStrokes.isNotEmpty() || selTexts.isNotEmpty() || selImages.isNotEmpty()) {
@@ -2863,6 +2935,7 @@ class NoteCanvasView @JvmOverloads constructor(
             SelectionEditMode.RESIZE -> scale != 1f
             SelectionEditMode.ROTATE -> deg != 0f || dx != 0f || dy != 0f
         }
+        val wasStarted = moveStarted
 
         val savedStrokes = ArrayList<Pair<Int, StrokeItem>>(origStrokes)
         val savedTexts = ArrayList<TextItem>(origTexts)
@@ -2874,6 +2947,11 @@ class NoteCanvasView @JvmOverloads constructor(
 
         if (!pageValid) {
             clearSelection()
+            return
+        }
+
+        if (editMode == SelectionEditMode.MOVE && !wasStarted) {
+            cycleSelectionAt(page, moveDownSx, moveDownSy)
             return
         }
 
@@ -3098,6 +3176,26 @@ class NoteCanvasView @JvmOverloads constructor(
         pendingDuplicateTap = false
         pendingColorTap = false
         if (hadSelection) invalidate()
+    }
+
+    val selectFilterFull: Boolean
+        get() = selectStrokes && selectTexts && selectImages
+
+    fun setSelectFilters(strokes: Boolean, texts: Boolean, images: Boolean) {
+        if (!strokes && !texts && !images) return
+        if (selectStrokes == strokes && selectTexts == texts && selectImages == images) return
+        selectStrokes = strokes
+        selectTexts = texts
+        selectImages = images
+        if (selPage != null) {
+            if (!strokes) selStrokes.clear()
+            if (!texts) selTexts.clear()
+            if (!images) selImages.clear()
+            if (selStrokes.isEmpty() && selTexts.isEmpty() && selImages.isEmpty()) {
+                selPage = null
+            }
+        }
+        invalidate()
     }
 
     fun hasColorableSelection(): Boolean =

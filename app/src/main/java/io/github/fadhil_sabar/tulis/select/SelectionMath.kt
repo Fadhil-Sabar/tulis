@@ -8,6 +8,12 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 object SelectionMath {
+    fun nextSlot(current: Int, count: Int): Int {
+        if (count <= 0) return -1
+        if (current < 0 || current >= count) return 0
+        return (current + 1) % count
+    }
+
     fun union(boxes: List<FloatArray>): FloatArray? {
         var hasBox = false
         var left = 0f
