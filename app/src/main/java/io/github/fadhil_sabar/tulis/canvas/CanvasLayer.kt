@@ -121,6 +121,8 @@ class CanvasLayer(context: Context) : View(context) {
     }
 
     private val pageRenderCache: PageRenderCache = PageRenderCache(context)
+    private var retainedStack: PageStack? = null
+    private var retainedResidentVersion = -1
 
     private val dotRadiusPx = 1.4f * density
     private val dotPaint = Paint().apply {
@@ -285,6 +287,12 @@ class CanvasLayer(context: Context) : View(context) {
         recCount = 0
         recBounds.setEmpty()
         contentDirty = true
+        retainedStack = null
+        retainedResidentVersion = -1
+    }
+
+    fun trimMemory() {
+        trimCache()
     }
 
     private fun onViewportChanged() {
@@ -346,6 +354,15 @@ class CanvasLayer(context: Context) : View(context) {
 
     private fun drawPagedStack(canvas: Canvas, w: Int, h: Int) {
         val s = stack ?: return
+        if (retainedStack !== s || retainedResidentVersion != s.residentVersion) {
+            val residentPages = ArrayList<PageContent>()
+            for (index in s.residentIndices()) {
+                s.get(index)?.let { residentPages.add(it) }
+            }
+            pageRenderCache.retainOnly(residentPages)
+            retainedStack = s
+            retainedResidentVersion = s.residentVersion
+        }
         bgPaint.color = Palette.DESK
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), bgPaint)
 

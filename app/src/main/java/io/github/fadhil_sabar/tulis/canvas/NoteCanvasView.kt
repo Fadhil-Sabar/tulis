@@ -19,6 +19,7 @@ import android.widget.OverScroller
 import androidx.ink.strokes.Stroke
 import androidx.input.motionprediction.MotionEventPredictor
 import io.github.fadhil_sabar.tulis.ink.InkBridge
+import io.github.fadhil_sabar.tulis.ink.InkRenderer
 import io.github.fadhil_sabar.tulis.ink.InkStroke
 import io.github.fadhil_sabar.tulis.ink.forEachInDrawOrder
 import io.github.fadhil_sabar.tulis.ink.LiveInk
@@ -133,6 +134,10 @@ class NoteCanvasView @JvmOverloads constructor(
         }
 
     fun imageProvider(): ImageProvider? = currentImageProvider
+
+    fun trimMemory() {
+        canvasLayer.trimMemory()
+    }
 
     val viewport: Viewport
 
@@ -876,6 +881,27 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     fun renderPageThumbnail(page: PageContent, sizePx: Int): Bitmap {
+        return renderPageThumbnail(page, sizePx, currentImageProvider, thumbnailRenderer, canvasLayer.pageW, canvasLayer.pageH)
+    }
+
+    fun renderPageThumbnailSnapshot(
+        page: PageContent,
+        sizePx: Int,
+        imageProvider: ImageProvider? = null,
+        pageW: Float = canvasLayer.pageW,
+        pageH: Float = canvasLayer.pageH
+    ): Bitmap {
+        return renderPageThumbnail(page, sizePx, imageProvider, InkBridge.createRenderer(), pageW, pageH)
+    }
+
+    private fun renderPageThumbnail(
+        page: PageContent,
+        sizePx: Int,
+        imageProvider: ImageProvider?,
+        renderer: InkRenderer,
+        pageW: Float,
+        pageH: Float
+    ): Bitmap {
         val targetH = sizePx * 130 / 170
         val bmp = Bitmap.createBitmap(sizePx, targetH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
@@ -884,7 +910,7 @@ class NoteCanvasView @JvmOverloads constructor(
         canvas.drawColor(Palette.KRAFT)
 
         val sheetH = (targetH - 16).coerceAtLeast(1).toFloat()
-        val sheetW = sheetH * (canvasLayer.pageW / canvasLayer.pageH)
+        val sheetW = sheetH * (pageW / pageH)
         val left = (sizePx - sheetW) / 2f
         val top = (targetH - sheetH) / 2f
         val pageRect = RectF(left, top, left + sheetW, top + sheetH)
@@ -899,14 +925,14 @@ class NoteCanvasView @JvmOverloads constructor(
         canvas.drawRect(pageRect, paint)
 
         if (page.strokes.isNotEmpty() || page.texts.isNotEmpty() || page.images.isNotEmpty()) {
-            val scale = sheetW / canvasLayer.pageW
+            val scale = sheetW / pageW
             val drawMatrix = Matrix()
             drawMatrix.setScale(scale, scale)
             drawMatrix.postTranslate(left, top)
 
             val saveCount = canvas.save()
             canvas.clipRect(pageRect)
-            drawPageContentToThumbnail(canvas, page, drawMatrix, scale, left, top, paint)
+            drawPageContentToThumbnail(canvas, page, drawMatrix, scale, left, top, paint, renderer, imageProvider)
             canvas.restoreToCount(saveCount)
         }
 
@@ -914,10 +940,14 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     fun renderThumbnail(sizePx: Int): Bitmap {
+        val p = canvasLayer.page
+        if (mode == NoteMode.INFINITE) {
+            return renderInfiniteThumbnail(p, sizePx, currentImageProvider, thumbnailRenderer)
+        }
+
         val targetH = sizePx * 130 / 170
         val bmp = Bitmap.createBitmap(sizePx, targetH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
-        val p = canvasLayer.page
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -950,76 +980,90 @@ class NoteCanvasView @JvmOverloads constructor(
                 drawPageContentToThumbnail(canvas, p, drawMatrix, scale, left, top, paint)
                 canvas.restoreToCount(saveCount)
             }
-        } else {
-            canvas.drawColor(Palette.CARD)
+        }
 
-            paint.style = Paint.Style.FILL
-            paint.color = Palette.DOT_CARD
-            val dotSpacing = 14f
-            val dotRadius = 1.2f
-            var dx = dotSpacing / 2f
-            while (dx < sizePx) {
-                var dy = dotSpacing / 2f
-                while (dy < targetH) {
-                    canvas.drawCircle(dx, dy, dotRadius, paint)
-                    dy += dotSpacing
+        return bmp
+    }
+
+    fun renderInfiniteThumbnailSnapshot(page: PageContent, sizePx: Int, imageProvider: ImageProvider? = null): Bitmap {
+        return renderInfiniteThumbnail(page, sizePx, imageProvider, InkBridge.createRenderer())
+    }
+
+    private fun renderInfiniteThumbnail(
+        page: PageContent?,
+        sizePx: Int,
+        imageProvider: ImageProvider?,
+        renderer: InkRenderer
+    ): Bitmap {
+        val targetH = sizePx * 130 / 170
+        val bmp = Bitmap.createBitmap(sizePx, targetH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        canvas.drawColor(Palette.CARD)
+
+        paint.style = Paint.Style.FILL
+        paint.color = Palette.DOT_CARD
+        val dotSpacing = 14f
+        val dotRadius = 1.2f
+        var dx = dotSpacing / 2f
+        while (dx < sizePx) {
+            var dy = dotSpacing / 2f
+            while (dy < targetH) {
+                canvas.drawCircle(dx, dy, dotRadius, paint)
+                dy += dotSpacing
+            }
+            dx += dotSpacing
+        }
+
+        if (page != null) {
+            var hasContent = false
+            val contentRect = RectF()
+            val bounds = RectF()
+
+            for (stroke in page.strokes) {
+                if (stroke.worldBounds(bounds)) {
+                    if (!hasContent) {
+                        contentRect.set(bounds)
+                        hasContent = true
+                    } else {
+                        contentRect.union(bounds)
+                    }
                 }
-                dx += dotSpacing
+            }
+            for (text in page.texts) {
+                text.worldBounds(bounds)
+                if (!hasContent) {
+                    contentRect.set(bounds)
+                    hasContent = true
+                } else {
+                    contentRect.union(bounds)
+                }
+            }
+            for (img in page.images) {
+                img.worldBounds(bounds)
+                if (!hasContent) {
+                    contentRect.set(bounds)
+                    hasContent = true
+                } else {
+                    contentRect.union(bounds)
+                }
             }
 
-            if (p != null) {
-                var hasContent = false
-                val contentRect = RectF()
-                val bounds = RectF()
-
-                for (stroke in p.strokes) {
-                    if (stroke.worldBounds(bounds)) {
-                        if (!hasContent) {
-                            contentRect.set(bounds)
-                            hasContent = true
-                        } else {
-                            contentRect.union(bounds)
-                        }
-                    }
-                }
-                for (text in p.texts) {
-                    text.worldBounds(bounds)
-                    if (!hasContent) {
-                        contentRect.set(bounds)
-                        hasContent = true
-                    } else {
-                        contentRect.union(bounds)
-                    }
-                }
-                for (img in p.images) {
-                    img.worldBounds(bounds)
-                    if (!hasContent) {
-                        contentRect.set(bounds)
-                        hasContent = true
-                    } else {
-                        contentRect.union(bounds)
-                    }
-                }
-
-                if (hasContent) {
-                    val rw = max(1f, contentRect.width())
-                    val rh = max(1f, contentRect.height())
-                    val margin = 0.10f
-                    val availW = sizePx * (1f - 2f * margin)
-                    val availH = targetH * (1f - 2f * margin)
-                    val scale = minOf(availW / rw, availH / rh)
-
-                    val scaledW = rw * scale
-                    val scaledH = rh * scale
-                    val tx = (sizePx - scaledW) / 2f - contentRect.left * scale
-                    val ty = (targetH - scaledH) / 2f - contentRect.top * scale
-
-                    val drawMatrix = Matrix()
-                    drawMatrix.setScale(scale, scale)
-                    drawMatrix.postTranslate(tx, ty)
-
-                    drawPageContentToThumbnail(canvas, p, drawMatrix, scale, tx, ty, paint)
-                }
+            if (hasContent) {
+                val rw = max(1f, contentRect.width())
+                val rh = max(1f, contentRect.height())
+                val margin = 0.10f
+                val availW = sizePx * (1f - 2f * margin)
+                val availH = targetH * (1f - 2f * margin)
+                val scale = minOf(availW / rw, availH / rh)
+                val scaledW = rw * scale
+                val scaledH = rh * scale
+                val tx = (sizePx - scaledW) / 2f - contentRect.left * scale
+                val ty = (targetH - scaledH) / 2f - contentRect.top * scale
+                val drawMatrix = Matrix()
+                drawMatrix.setScale(scale, scale)
+                drawMatrix.postTranslate(tx, ty)
+                drawPageContentToThumbnail(canvas, page, drawMatrix, scale, tx, ty, paint, renderer, imageProvider)
             }
         }
 
@@ -1033,16 +1077,18 @@ class NoteCanvasView @JvmOverloads constructor(
         scale: Float,
         tx: Float,
         ty: Float,
-        textPaint: Paint
+        textPaint: Paint,
+        renderer: InkRenderer = thumbnailRenderer,
+        imageProvider: ImageProvider? = currentImageProvider
     ) {
         val tempMat = Matrix()
         if (page.images.isNotEmpty()) {
             val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
             val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            ImageDraw.drawAll(canvas, page.images, drawMatrix, scale, currentImageProvider, imgPaint, placeholderPaint, tempMat)
+            ImageDraw.drawAll(canvas, page.images, drawMatrix, scale, imageProvider, imgPaint, placeholderPaint, tempMat)
         }
         forEachInDrawOrder(page.strokes) { stroke ->
-            InkBridge.draw(thumbnailRenderer, canvas, stroke, drawMatrix, tempMat)
+            InkBridge.draw(renderer, canvas, stroke, drawMatrix, tempMat)
         }
         textPaint.style = Paint.Style.FILL
         for (text in page.texts) {
@@ -1107,6 +1153,13 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!isEnabled) {
+            if (gestureState != GestureState.NONE || activeStrokeId != null || pending != null) {
+                handleTouchCancel(event)
+                endGesture()
+            }
+            return false
+        }
         val action = event.actionMasked
         val actionIndex = event.actionIndex
 
@@ -2245,10 +2298,13 @@ class NoteCanvasView @JvmOverloads constructor(
         val radiusWorld = (eraseHitRadiusDp * resources.displayMetrics.density) / currentScale
 
         eraseBatch.clear()
-        val strokes = p.strokes
-        val count = strokes.size
-        for (i in 0 until count) {
-            val stroke = strokes[i]
+        val candidates = p.strokeCandidates(
+            localX - radiusWorld,
+            localY - radiusWorld,
+            localX + radiusWorld,
+            localY + radiusWorld
+        )
+        for (stroke in candidates) {
             if (stroke.hitTest(localX, localY, radiusWorld)) {
                 eraseBatch.add(stroke)
             }
@@ -2403,19 +2459,21 @@ class NoteCanvasView @JvmOverloads constructor(
             }
         }
         if (selectStrokes) {
-            val strokes = page.strokes
-            for (i in strokes.indices.reversed()) {
-                val item = strokes[i]
+            val candidates = page.strokeCandidateIndices(lx - radiusWorld, ly - radiusWorld, lx + radiusWorld, ly + radiusWorld)
+            for (i in candidates.indices.reversed()) {
+                val index = candidates[i]
+                val item = page.strokes[index]
                 if (item.brushKind != BrushKind.HIGHLIGHTER && item.hitTest(lx, ly, radiusWorld)) {
                     tapCandKind.add(TAP_KIND_STROKE)
-                    tapCandIndex.add(i)
+                    tapCandIndex.add(index)
                 }
             }
-            for (i in strokes.indices.reversed()) {
-                val item = strokes[i]
+            for (i in candidates.indices.reversed()) {
+                val index = candidates[i]
+                val item = page.strokes[index]
                 if (item.brushKind == BrushKind.HIGHLIGHTER && item.hitTest(lx, ly, radiusWorld)) {
                     tapCandKind.add(TAP_KIND_STROKE)
-                    tapCandIndex.add(i)
+                    tapCandIndex.add(index)
                 }
             }
         }
@@ -2522,9 +2580,21 @@ class NoteCanvasView @JvmOverloads constructor(
             if (lassoCount >= 6) {
                 val poly = lassoBuffer.copyOf(lassoCount)
                 if (selectStrokes) {
-                    val strokes = page.strokes
-                    for (i in 0 until strokes.size) {
-                        val item = strokes[i]
+                    var minX = Float.POSITIVE_INFINITY
+                    var minY = Float.POSITIVE_INFINITY
+                    var maxX = Float.NEGATIVE_INFINITY
+                    var maxY = Float.NEGATIVE_INFINITY
+                    var pointIndex = 0
+                    while (pointIndex < poly.size) {
+                        minX = minOf(minX, poly[pointIndex])
+                        minY = minOf(minY, poly[pointIndex + 1])
+                        maxX = maxOf(maxX, poly[pointIndex])
+                        maxY = maxOf(maxY, poly[pointIndex + 1])
+                        pointIndex += 2
+                    }
+                    val candidates = page.strokeCandidateIndices(minX, minY, maxX, maxY)
+                    for (index in candidates) {
+                        val item = page.strokes[index]
                         if (Lasso.selects(poly, item.worldPoints(), 0.6f)) {
                             selStrokes.add(item)
                         }

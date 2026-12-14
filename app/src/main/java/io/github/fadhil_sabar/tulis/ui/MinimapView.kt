@@ -44,6 +44,7 @@ class MinimapView @JvmOverloads constructor(
     private val padPx = 6f * density
 
     private val contentBounds = RectF()
+    private val cachedContentBounds = RectF()
     private val strokeBounds = RectF()
     private val worldMapRect = RectF()
     private val cachedWorldMapRect = RectF()
@@ -94,6 +95,9 @@ class MinimapView @JvmOverloads constructor(
     private var cachedCanvas: Canvas? = null
     private var lastRevision = -1
     private var lastPage: PageContent? = null
+    private var boundsPage: PageContent? = null
+    private var boundsRevision = -1
+    private var hasCachedContentBounds = false
 
     init {
         background = bgDrawable
@@ -160,13 +164,27 @@ class MinimapView @JvmOverloads constructor(
             viewRect.set(-500f, -500f, 500f, 500f)
         }
 
-        var hasContent = false
         val page = cv.getPage()
-        if (page != null) {
-            val strokes = page.strokes
-            val strokeCount = strokes.size
-            for (i in 0 until strokeCount) {
-                if (strokes[i].worldBounds(strokeBounds)) {
+        val pageRevision = page?.revision ?: 0
+        if (page !== boundsPage || pageRevision != boundsRevision) {
+            var hasContent = false
+            if (page != null) {
+                val strokes = page.strokes
+                val strokeCount = strokes.size
+                for (i in 0 until strokeCount) {
+                    if (strokes[i].worldBounds(strokeBounds)) {
+                        if (!hasContent) {
+                            contentBounds.set(strokeBounds)
+                            hasContent = true
+                        } else {
+                            contentBounds.union(strokeBounds)
+                        }
+                    }
+                }
+                val texts = page.texts
+                val textCount = texts.size
+                for (i in 0 until textCount) {
+                    texts[i].worldBounds(strokeBounds)
                     if (!hasContent) {
                         contentBounds.set(strokeBounds)
                         hasContent = true
@@ -174,35 +192,33 @@ class MinimapView @JvmOverloads constructor(
                         contentBounds.union(strokeBounds)
                     }
                 }
-            }
-            val texts = page.texts
-            val textCount = texts.size
-            for (i in 0 until textCount) {
-                texts[i].worldBounds(strokeBounds)
-                if (!hasContent) {
-                    contentBounds.set(strokeBounds)
-                    hasContent = true
-                } else {
-                    contentBounds.union(strokeBounds)
-                }
-            }
-            val images = page.images
-            val imageCount = images.size
-            for (i in 0 until imageCount) {
-                val img = images[i]
-                if (img.w > 0f && img.h > 0f) {
-                    img.worldBounds(strokeBounds)
-                    if (!hasContent) {
-                        contentBounds.set(strokeBounds)
-                        hasContent = true
-                    } else {
-                        contentBounds.union(strokeBounds)
+                val images = page.images
+                val imageCount = images.size
+                for (i in 0 until imageCount) {
+                    val img = images[i]
+                    if (img.w > 0f && img.h > 0f) {
+                        img.worldBounds(strokeBounds)
+                        if (!hasContent) {
+                            contentBounds.set(strokeBounds)
+                            hasContent = true
+                        } else {
+                            contentBounds.union(strokeBounds)
+                        }
                     }
                 }
             }
+            hasCachedContentBounds = hasContent
+            if (hasContent) {
+                cachedContentBounds.set(contentBounds)
+            } else {
+                cachedContentBounds.setEmpty()
+            }
+            boundsPage = page
+            boundsRevision = pageRevision
         }
 
-        if (hasContent) {
+        if (hasCachedContentBounds) {
+            contentBounds.set(cachedContentBounds)
             out.set(contentBounds)
             out.union(viewRect)
         } else {

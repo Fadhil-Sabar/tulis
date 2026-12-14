@@ -61,6 +61,33 @@ class PageContent {
     private val undoStack: MutableList<Action> = ArrayList()
     private val redoStack: MutableList<Action> = ArrayList()
     private var activeEraseGroup: EraseGroupAction? = null
+    private var strokeIndexRevision = -1
+    private var strokeIndexSize = -1
+    private var strokeIndex: StrokeSpatialIndex? = null
+    private var strokeIndexPositionsStale = false
+
+    fun strokeCandidates(left: Float, top: Float, right: Float, bottom: Float): List<StrokeItem> {
+        ensureStrokeIndex()
+        return strokeIndex?.query(left, top, right, bottom) ?: emptyList()
+    }
+
+    fun strokeCandidateIndices(left: Float, top: Float, right: Float, bottom: Float): List<Int> {
+        ensureStrokeIndex()
+        if (strokeIndexPositionsStale) {
+            strokeIndex?.reindex(strokes)
+            strokeIndexPositionsStale = false
+        }
+        return strokeIndex?.queryIndices(left, top, right, bottom) ?: emptyList()
+    }
+
+    private fun ensureStrokeIndex() {
+        if (strokeIndex == null || strokeIndexRevision != revision || strokeIndexSize != strokes.size) {
+            strokeIndex = StrokeSpatialIndex(strokes)
+            strokeIndexRevision = revision
+            strokeIndexSize = strokes.size
+            strokeIndexPositionsStale = false
+        }
+    }
 
     private interface Action {
         fun undo()
@@ -324,10 +351,14 @@ class PageContent {
     fun removeStrokes(list: List<StrokeItem>) {
         if (list.isEmpty()) return
         strokes.removeAll(list)
+        strokeIndex?.remove(list)
         val group = activeEraseGroup
         if (group != null) {
             group.addAll(list)
             revision++
+            strokeIndexRevision = revision
+            strokeIndexSize = strokes.size
+            strokeIndexPositionsStale = true
         } else {
             pushAction(RemoveStrokesAction(ArrayList(list)))
         }

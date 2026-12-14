@@ -21,6 +21,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -30,8 +33,13 @@ import java.util.concurrent.TimeUnit
 
 data class TrashedNotebook(val meta: NotebookMeta, val deletedAt: Long)
 
+sealed interface PageLoadResult {
+    data class Loaded(val page: PageContent) : PageLoadResult
+    data class Failed(val cause: Throwable) : PageLoadResult
+}
+
 class NotebookRepository(private val context: Context) {
-    private val executor = Executors.newSingleThreadExecutor()
+    private val executor = storageExecutor
     private val mainHandler = Handler(Looper.getMainLooper())
 
     init {
@@ -88,7 +96,7 @@ class NotebookRepository(private val context: Context) {
         return File(File(notebooksDir, id), "page_$index.bin")
     }
 
-    private fun atomicWriteFile(targetFile: File, writer: (FileOutputStream) -> Unit) = synchronized(PageMigration.lock) {
+    private fun atomicWriteFile(targetFile: File, writer: (FileOutputStream) -> Unit): Unit = synchronized(PageMigration.lock) {
         val parent = targetFile.parentFile ?: return
         if (!parent.exists()) {
             parent.mkdirs()
@@ -100,11 +108,10 @@ class NotebookRepository(private val context: Context) {
                 fos.flush()
                 fos.fd.sync()
             }
-            if (!tmpFile.renameTo(targetFile)) {
-                targetFile.delete()
-                if (!tmpFile.renameTo(targetFile)) {
-                    throw IOException("Failed to rename $tmpFile to $targetFile")
-                }
+            try {
+                Files.move(tmpFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (e: AtomicMoveNotSupportedException) {
+                Files.move(tmpFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
         } catch (e: Exception) {
             tmpFile.delete()
@@ -428,11 +435,14 @@ class NotebookRepository(private val context: Context) {
     }
 
     fun saveMetaAsync(meta: NotebookMeta) {
+        saveMetaAsync(meta) {}
+    }
+
+    fun saveMetaAsync(meta: NotebookMeta, cb: (Boolean) -> Unit) {
+        val snapshot = meta.copy()
         executor.execute {
-            try {
-                writeMetaSync(meta)
-            } catch (t: Throwable) {
-            }
+            val ok = try { writeMetaSync(snapshot); true } catch (t: Throwable) { false }
+            mainHandler.post { cb(ok) }
         }
     }
 
@@ -449,23 +459,25 @@ class NotebookRepository(private val context: Context) {
     }
 
     fun loadPage(id: String, index: Int, cb: (PageContent) -> Unit) {
+        loadPageResult(id, index) { result ->
+            cb((result as? PageLoadResult.Loaded)?.page ?: PageContent())
+        }
+    }
+
+    fun loadPageResult(id: String, index: Int, cb: (PageLoadResult) -> Unit) {
         executor.execute {
             val file = pageFile(id, index)
-            val content: PageContent = if (!file.exists()) {
-                PageContent()
+            val result: PageLoadResult = if (!file.exists()) {
+                PageLoadResult.Loaded(PageContent())
             } else {
                 try {
-                    FileInputStream(file).use { fis ->
-                        PageCodec.read(fis)
-                    }
+                    PageLoadResult.Loaded(FileInputStream(file).use { fis -> PageCodec.read(fis) })
                 } catch (t: Throwable) {
-                    val corruptFile = File(file.parentFile, file.name + ".corrupt")
-                    file.renameTo(corruptFile)
-                    PageContent()
+                    PageLoadResult.Failed(t)
                 }
             }
             mainHandler.post {
-                cb(content)
+                cb(result)
             }
         }
     }
@@ -478,146 +490,128 @@ class NotebookRepository(private val context: Context) {
         return out
     }
 
+    private fun snapshotPage(page: PageContent): PageContent {
+        val snapshot = PageContent()
+        for (item in page.strokes) {
+            snapshot.strokes.add(
+                StrokeItem(
+                    stroke = item.stroke,
+                    brushKind = item.brushKind,
+                    colorArgb = item.colorArgb,
+                    sizePx = item.sizePx,
+                    strokeToWorld = android.graphics.Matrix(item.strokeToWorld),
+                    encodedInputs = item.encodedInputs
+                )
+            )
+        }
+        for (item in page.texts) {
+            snapshot.texts.add(
+                TextItem(item.x, item.y, item.sizeWorld, item.colorArgb, item.widthWorld, item.text)
+            )
+        }
+        snapshot.images.addAll(copyImages(page.images))
+        snapshot.revision = page.revision
+        return snapshot
+    }
+
     fun savePageAsync(id: String, index: Int, page: PageContent) {
-        val strokeSnapshots = ArrayList<StrokeItem>(page.strokes.size)
-        for (item in page.strokes) {
-            val cached = item.encodedInputs
-            val copyEncoded = cached?.copyOf()
-            strokeSnapshots.add(
-                StrokeItem(
-                    stroke = item.stroke,
-                    brushKind = item.brushKind,
-                    colorArgb = item.colorArgb,
-                    sizePx = item.sizePx,
-                    strokeToWorld = item.strokeToWorld,
-                    encodedInputs = copyEncoded
-                )
-            )
+        savePageAsync(id, index, page) {}
+    }
+
+    fun savePageAsync(id: String, index: Int, page: PageContent, cb: (Boolean) -> Unit) {
+        val snapshot = try { snapshotPage(page) } catch (t: Throwable) {
+            mainHandler.post { cb(false) }
+            return
         }
-        val textSnapshots = ArrayList<TextItem>(page.texts.size)
-        for (item in page.texts) {
-            textSnapshots.add(
-                TextItem(
-                    x = item.x,
-                    y = item.y,
-                    sizeWorld = item.sizeWorld,
-                    colorArgb = item.colorArgb,
-                    widthWorld = item.widthWorld,
-                    text = item.text
-                )
-            )
-        }
-        val imageSnapshots = copyImages(page.images)
 
         executor.execute {
-            try {
-                val preparedPage = PageContent()
-                preparedPage.strokes.addAll(strokeSnapshots)
-                preparedPage.texts.addAll(textSnapshots)
-                preparedPage.images.addAll(imageSnapshots)
-
+            val ok = try {
                 val target = pageFile(id, index)
                 atomicWriteFile(target) { fos ->
-                    PageCodec.write(fos, preparedPage)
+                    PageCodec.write(fos, snapshot)
                 }
-            } catch (t: Throwable) {
-            }
+                true
+            } catch (t: Throwable) { false }
+            mainHandler.post { cb(ok) }
         }
     }
 
-    fun deletePage(id: String, index: Int, pageCount: Int) {
+    fun deletePage(id: String, index: Int, pageCount: Int, cb: (Boolean) -> Unit = {}) {
+        if (index !in 0 until pageCount || pageCount <= 1) {
+            mainHandler.post { cb(false) }
+            return
+        }
         executor.execute {
-            try {
-                val target = pageFile(id, index)
-                if (target.exists()) {
-                    target.delete()
-                }
-                val thumbTarget = pageThumbFile(id, index)
-                if (thumbTarget.exists()) {
-                    thumbTarget.delete()
-                }
-                for (k in index + 1 until pageCount) {
-                    val oldFile = pageFile(id, k)
-                    val newFile = pageFile(id, k - 1)
-                    if (oldFile.exists()) {
-                        oldFile.renameTo(newFile)
+            val ok = try {
+                PageFileTransaction.run(notebookDir(id), index..(pageCount - 1)) {
+                    val target = pageFile(id, index)
+                    if (target.exists() && !target.delete()) throw IOException("Gagal menghapus ${target.name}")
+                    val thumbTarget = pageThumbFile(id, index)
+                    if (thumbTarget.exists() && !thumbTarget.delete()) throw IOException("Gagal menghapus ${thumbTarget.name}")
+                    for (k in index + 1 until pageCount) {
+                        val oldFile = pageFile(id, k)
+                        val newFile = pageFile(id, k - 1)
+                        if (oldFile.exists() && !oldFile.renameTo(newFile)) {
+                            throw IOException("Gagal memindah ${oldFile.name}")
+                        }
+
+                        val oldThumb = pageThumbFile(id, k)
+                        val newThumb = pageThumbFile(id, k - 1)
+                        if (oldThumb.exists() && !oldThumb.renameTo(newThumb)) {
+                            throw IOException("Gagal memindah ${oldThumb.name}")
+                        }
                     }
-
-                    val oldThumb = pageThumbFile(id, k)
-                    val newThumb = pageThumbFile(id, k - 1)
-                    if (oldThumb.exists()) {
-                        oldThumb.renameTo(newThumb)
-                    }
-                }
-            } catch (t: Throwable) {
-            }
-        }
-    }
-
-    fun insertPage(id: String, index: Int, pageCount: Int, page: PageContent) {
-        val strokeSnapshots = ArrayList<StrokeItem>(page.strokes.size)
-        for (item in page.strokes) {
-            val cached = item.encodedInputs
-            val copyEncoded = cached?.copyOf()
-            strokeSnapshots.add(
-                StrokeItem(
-                    stroke = item.stroke,
-                    brushKind = item.brushKind,
-                    colorArgb = item.colorArgb,
-                    sizePx = item.sizePx,
-                    strokeToWorld = item.strokeToWorld,
-                    encodedInputs = copyEncoded
-                )
-            )
-        }
-        val textSnapshots = ArrayList<TextItem>(page.texts.size)
-        for (item in page.texts) {
-            textSnapshots.add(
-                TextItem(
-                    x = item.x,
-                    y = item.y,
-                    sizeWorld = item.sizeWorld,
-                    colorArgb = item.colorArgb,
-                    widthWorld = item.widthWorld,
-                    text = item.text
-                )
-            )
-        }
-        val imageSnapshots = copyImages(page.images)
-
-        executor.execute {
-            try {
-                for (k in pageCount - 2 downTo index) {
-                    val src = pageFile(id, k)
-                    val dst = pageFile(id, k + 1)
-                    if (src.exists()) {
-                        src.renameTo(dst)
-                    }
-
-                    val srcThumb = pageThumbFile(id, k)
-                    val dstThumb = pageThumbFile(id, k + 1)
-                    if (srcThumb.exists()) {
-                        srcThumb.renameTo(dstThumb)
-                    }
-                }
-
-                val preparedPage = PageContent()
-                preparedPage.strokes.addAll(strokeSnapshots)
-                preparedPage.texts.addAll(textSnapshots)
-                preparedPage.images.addAll(imageSnapshots)
-
-                val target = pageFile(id, index)
-                atomicWriteFile(target) { fos ->
-                    PageCodec.write(fos, preparedPage)
-                }
-
-                val meta = parseMeta(metaFile(id))
-                if (meta != null) {
-                    meta.pageCount = pageCount
+                    val meta = parseMeta(metaFile(id)) ?: throw IOException("Metadata notebook tidak valid")
+                    meta.pageCount = (pageCount - 1).coerceAtLeast(1)
+                    meta.lastPage = index.coerceAtMost(meta.pageCount - 1)
                     writeMetaSync(meta)
                 }
-            } catch (t: Throwable) {
-            }
+                true
+            } catch (t: Throwable) { false }
+            mainHandler.post { cb(ok) }
+        }
+    }
+
+    fun insertPage(id: String, index: Int, pageCount: Int, page: PageContent, cb: (Boolean) -> Unit = {}) {
+        if (index !in 0 until pageCount || pageCount < 1) {
+            mainHandler.post { cb(false) }
+            return
+        }
+        val snapshot = try { snapshotPage(page) } catch (t: Throwable) {
+            mainHandler.post { cb(false) }
+            return
+        }
+
+        executor.execute {
+            val ok = try {
+                PageFileTransaction.run(notebookDir(id), index..(pageCount - 1)) {
+                    for (k in pageCount - 2 downTo index) {
+                        val src = pageFile(id, k)
+                        val dst = pageFile(id, k + 1)
+                        if (src.exists() && !src.renameTo(dst)) {
+                            throw IOException("Gagal memindah ${src.name}")
+                        }
+
+                        val srcThumb = pageThumbFile(id, k)
+                        val dstThumb = pageThumbFile(id, k + 1)
+                        if (srcThumb.exists() && !srcThumb.renameTo(dstThumb)) {
+                            throw IOException("Gagal memindah ${srcThumb.name}")
+                        }
+                    }
+
+                    val target = pageFile(id, index)
+                    atomicWriteFile(target) { fos ->
+                        PageCodec.write(fos, snapshot)
+                    }
+
+                    val meta = parseMeta(metaFile(id)) ?: throw IOException("Metadata notebook tidak valid")
+                    meta.pageCount = pageCount
+                    meta.lastPage = index.coerceAtMost(pageCount - 1)
+                    writeMetaSync(meta)
+                }
+                true
+            } catch (t: Throwable) { false }
+            mainHandler.post { cb(ok) }
         }
     }
 
@@ -937,12 +931,14 @@ class NotebookRepository(private val context: Context) {
     }
 
     private fun migrateAllNotebooks() {
-        try {
-            val dirs = notebooksDir.listFiles { f -> f.isDirectory && f.name != ".trash" } ?: return
-            for (dir in dirs) {
+        val dirs = notebooksDir.listFiles { f -> f.isDirectory && f.name != ".trash" } ?: return
+        for (dir in dirs) {
+            try {
+                val journal = File(dir, ".page_transaction")
+                if (journal.exists()) PageFileTransaction.recover(dir)
                 migrateNotebook(dir)
+            } catch (t: Throwable) {
             }
-        } catch (t: Throwable) {
         }
     }
 
@@ -968,6 +964,7 @@ class NotebookRepository(private val context: Context) {
     }
 
     private companion object {
+        val storageExecutor = Executors.newSingleThreadExecutor()
         val migrationStarted = java.util.concurrent.atomic.AtomicBoolean(false)
     }
 }

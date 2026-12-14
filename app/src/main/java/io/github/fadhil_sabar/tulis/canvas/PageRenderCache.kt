@@ -92,7 +92,11 @@ class PageRenderCache(context: Context) {
         }
 
         if (needRecord) {
-            record(entry, page, pageToScreen, scale, curTx, curTy)
+            if (!record(entry, page, pageToScreen, scale, curTx, curTy)) {
+                discard(page)
+                drawStrokesDirect(canvas, page, pageToScreen, 0, currentSize)
+                return
+            }
         }
 
         val k = if (entry.recScale > 0f) scale / entry.recScale else 1f
@@ -118,7 +122,7 @@ class PageRenderCache(context: Context) {
         scale: Float,
         curTx: Float,
         curTy: Float
-    ) {
+    ): Boolean {
         Trace.beginSection("PageRenderCache.record")
         try {
             entry.recRevision = page.revision
@@ -137,7 +141,7 @@ class PageRenderCache(context: Context) {
                 node.setPosition(0, 0, 0, 0)
                 node.beginRecording(1, 1)
                 node.endRecording()
-                return
+                return true
             }
 
             var hasUnion = false
@@ -159,7 +163,7 @@ class PageRenderCache(context: Context) {
                 node.setPosition(0, 0, 0, 0)
                 node.beginRecording(1, 1)
                 node.endRecording()
-                return
+                return true
             }
 
             val margin = 8f * density
@@ -168,8 +172,20 @@ class PageRenderCache(context: Context) {
             val right = ceil(entry.recBounds.right + margin).toInt()
             val bottom = ceil(entry.recBounds.bottom + margin).toInt()
 
-            val nodeWidth = max(1, right - left)
-            val nodeHeight = max(1, bottom - top)
+            val widthLong = right.toLong() - left
+            val heightLong = bottom.toLong() - top
+            if (widthLong <= 0L || heightLong <= 0L || widthLong > MAX_NODE_DIMENSION || heightLong > MAX_NODE_DIMENSION || widthLong * heightLong > MAX_NODE_PIXELS) {
+                entry.dirty = true
+                entry.recRevision = -1
+                entry.recCount = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    node.discardDisplayList()
+                }
+                return false
+            }
+
+            val nodeWidth = max(1, widthLong.toInt())
+            val nodeHeight = max(1, heightLong.toInt())
 
             entry.recBounds.set(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
             node.setPosition(left, top, right, bottom)
@@ -184,9 +200,15 @@ class PageRenderCache(context: Context) {
             } finally {
                 node.endRecording()
             }
+            return true
         } finally {
             Trace.endSection()
         }
+    }
+
+    private companion object {
+        const val MAX_NODE_DIMENSION = 16384L
+        const val MAX_NODE_PIXELS = 16_777_216L
     }
 
     private fun drawStrokesDirect(
@@ -229,6 +251,21 @@ class PageRenderCache(context: Context) {
         val entry = nodes.remove(page) ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             entry.node.discardDisplayList()
+        }
+    }
+
+    fun retainOnly(pages: Collection<PageContent>) {
+        val retained = java.util.Collections.newSetFromMap(IdentityHashMap<PageContent, Boolean>())
+        retained.addAll(pages)
+        val iterator = nodes.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (!retained.contains(entry.key)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    entry.value.node.discardDisplayList()
+                }
+                iterator.remove()
+            }
         }
     }
 

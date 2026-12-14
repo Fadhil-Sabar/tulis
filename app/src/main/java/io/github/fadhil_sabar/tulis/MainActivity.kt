@@ -80,6 +80,14 @@ class MainActivity : Activity() {
 
     private var allNotebooks: List<NotebookMeta> = emptyList()
     private var folders: List<Folder> = emptyList()
+    private var folderItemCounts: Map<String, Int> = emptyMap()
+    private var trashCountCache = 0
+    private var metadataRefreshGeneration = 0
+    private var activityResumed = false
+    private var activityDestroyed = false
+    private var returningFromEditor = false
+    private var returningEditorId: String? = null
+    private var syncAfterPendingSave = false
     private var currentFolderId: String? = null
     private var displayedItems: List<HomeItem> = emptyList()
     private var currentFilter = FilterTab.ALL
@@ -124,15 +132,33 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        updateTrashBadge()
+        activityResumed = true
+        val returnedFromEditor = returningFromEditor
+        if (returningFromEditor) {
+            returningEditorId?.let { thumbMemoryCache.remove(it) }
+            returningFromEditor = false
+            returningEditorId = null
+        }
         refreshNotebooks()
         refreshVaultChip()
         vaultObserverRelease?.invoke()
         vaultObserverRelease = VaultSync.get(this).addStatusObserver { refreshVaultChip() }
-        io.github.fadhil_sabar.tulis.storage.VaultSync.get(this).requestSync(null)
+        val sync = VaultSync.get(this)
+        if (returnedFromEditor || syncAfterPendingSave) {
+            syncAfterPendingSave = true
+            repo.afterPending {
+                if (activityResumed && !activityDestroyed) {
+                    syncAfterPendingSave = false
+                    sync.requestSync(null)
+                }
+            }
+        } else {
+            sync.requestSync(null)
+        }
     }
 
     override fun onPause() {
+        activityResumed = false
         super.onPause()
         vaultObserverRelease?.invoke()
         vaultObserverRelease = null
@@ -170,7 +196,7 @@ class MainActivity : Activity() {
     }
 
     private fun showHomeMenu() {
-        val trashCount = repo.trashCount()
+        val trashCount = trashCountCache
         showActionsDialog("Menu", null, listOf(
             DialogAction("Tampilan", Palette.YELLOW, Palette.INK) {
                 io.github.fadhil_sabar.tulis.ui.showUiSettingsDialog(this) { recreate() }
@@ -217,14 +243,15 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        activityDestroyed = true
+        metadataRefreshGeneration++
         super.onDestroy()
         thumbExecutor.shutdown()
         thumbMemoryCache.evictAll()
     }
 
-    private fun updateTrashBadge() {
+    private fun updateTrashBadge(count: Int) {
         if (!::trashBadgeView.isInitialized) return
-        val count = repo.trashCount()
         if (count > 0) {
             trashBadgeView.visibility = View.VISIBLE
             trashBadgeView.text = if (count > 99) "99+" else count.toString()
@@ -851,10 +878,55 @@ class MainActivity : Activity() {
     }
 
     private fun refreshNotebooks() {
-        allNotebooks = repo.list()
-        folders = repo.listFolders()
-        if (currentFolderId != null && folders.none { it.id == currentFolderId }) currentFolderId = null
-        applyFilter()
+        val generation = ++metadataRefreshGeneration
+        repo.afterPending {
+            if (!isCurrentMetadataRequest(generation)) return@afterPending
+            thumbExecutor.execute {
+                val result = try {
+                    val notebooks = repo.list()
+                    val foldersSnapshot = repo.listFolders()
+                    val counts = HashMap<String, Int>()
+                    for (notebook in notebooks) {
+                        val folderId = notebook.folderId ?: continue
+                        counts[folderId] = (counts[folderId] ?: 0) + 1
+                    }
+                    for (folder in foldersSnapshot) {
+                        val parentId = folder.parentId ?: continue
+                        counts[parentId] = (counts[parentId] ?: 0) + 1
+                    }
+                    MetadataSnapshot(notebooks, foldersSnapshot, counts, repo.trashCount())
+                } catch (t: Throwable) {
+                    null
+                }
+                if (result != null) {
+                    mainHandler.post {
+                        if (!isCurrentMetadataRequest(generation)) return@post
+                        allNotebooks = result.notebooks
+                        folders = result.folders
+                        folderItemCounts = result.folderCounts
+                        trashCountCache = result.trashCount
+                        if (currentFolderId != null && folders.none { it.id == currentFolderId }) currentFolderId = null
+                        updateTrashBadge(trashCountCache)
+                        applyFilter()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isCurrentMetadataRequest(generation: Int): Boolean {
+        return !activityDestroyed && activityResumed && generation == metadataRefreshGeneration
+    }
+
+    private data class MetadataSnapshot(
+        val notebooks: List<NotebookMeta>,
+        val folders: List<Folder>,
+        val folderCounts: Map<String, Int>,
+        val trashCount: Int
+    )
+
+    private fun folderContentsCount(folderId: String): Int {
+        return folderItemCounts[folderId] ?: 0
     }
 
     private fun applyFilter() {
@@ -877,9 +949,7 @@ class MainActivity : Activity() {
         val folderItems = if (searching) emptyList() else folders
             .filter { it.parentId == currentFolderId }
             .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
-            .map { f ->
-                HomeItem.FolderItem(f, allNotebooks.count { it.folderId == f.id } + folders.count { it.parentId == f.id })
-            }
+            .map { f -> HomeItem.FolderItem(f, folderContentsCount(f.id)) }
         val upItems = if (searching || currentFolderId == null) emptyList() else {
             val parent = folders.firstOrNull { it.id == currentFolderId }?.parentId
             listOf(HomeItem.UpItem(parent, folders.firstOrNull { it.id == parent }?.name ?: "Beranda"))
@@ -920,6 +990,8 @@ class MainActivity : Activity() {
     }
 
     private fun openEditor(id: String) {
+        returningFromEditor = true
+        returningEditorId = id
         val intent = Intent(this, EditorActivity::class.java).apply {
             putExtra(EditorActivity.EXTRA_ID, id)
         }
@@ -1765,7 +1837,7 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDeleteFolder(folder: Folder) {
-        val inside = allNotebooks.count { it.folderId == folder.id } + folders.count { it.parentId == folder.id }
+        val inside = folderContentsCount(folder.id)
         val delete = {
             repo.deleteFolder(folder.id)
             if (currentFolderId == folder.id) currentFolderId = folder.parentId
@@ -1865,19 +1937,15 @@ class MainActivity : Activity() {
 
     private fun performDeleteNotebook(meta: NotebookMeta) {
         repo.softDelete(meta.id)
-        updateTrashBadge()
         refreshNotebooks()
         UndoBar.show(
             parent = rootLayout,
             message = "Notebook dihapus",
             onUndo = {
                 repo.restore(meta.id)
-                updateTrashBadge()
                 refreshNotebooks()
             },
-            onExpire = {
-                updateTrashBadge()
-            }
+            onExpire = {}
         )
     }
 

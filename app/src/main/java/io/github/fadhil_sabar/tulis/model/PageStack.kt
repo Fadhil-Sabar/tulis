@@ -7,8 +7,11 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
     }
 
     var generation: Int = 0
+    var residentVersion: Int = 0
+        private set
 
     private val residentMap = HashMap<Int, PageContent>()
+    private val evictedPages = LinkedHashMap<Int, PageContent>()
     private val savedRevisions = HashMap<PageContent, Int>()
     private val order = ArrayList<PageContent>()
     private val redoOrder = ArrayList<PageContent>()
@@ -49,23 +52,33 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
 
     fun get(i: Int): PageContent? = residentMap[i]
 
-    fun attach(i: Int, p: PageContent) {
+    fun attach(i: Int, p: PageContent): PageContent {
+        val restored = evictedPages.remove(i)
+        val attached = restored ?: p
         val existing = residentMap[i]
-        if (existing != null && existing !== p) {
+        if (existing != null && existing !== attached) {
             existing.onActionPushed = null
             savedRevisions.remove(existing)
             cleanHistoryFor(existing)
         }
-        residentMap[i] = p
-        savedRevisions[p] = p.revision
-        p.onActionPushed = { onActionPushed(it) }
+        if (existing !== attached) residentVersion++
+        residentMap[i] = attached
+        if (savedRevisions[attached] == null) savedRevisions[attached] = attached.revision
+        attached.onActionPushed = { onActionPushed(it) }
+        return attached
     }
 
     fun evict(i: Int): PageContent? {
         val p = residentMap.remove(i) ?: return null
+        residentVersion++
         p.onActionPushed = null
-        savedRevisions.remove(p)
-        cleanHistoryFor(p)
+        if (p.canUndo() || p.canRedo()) {
+            evictedPages[i] = p
+            trimEvictedPages()
+        } else {
+            savedRevisions.remove(p)
+            cleanHistoryFor(p)
+        }
         return p
     }
 
@@ -82,8 +95,8 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
         return list
     }
 
-    fun markSaved(p: PageContent) {
-        savedRevisions[p] = p.revision
+    fun markSaved(p: PageContent, revision: Int = p.revision) {
+        savedRevisions[p] = revision
     }
 
     fun insertAt(i: Int, p: PageContent) {
@@ -99,8 +112,10 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
         for (pair in shifted) {
             residentMap[pair.first] = pair.second
         }
+        shiftEvictedPages(i, 1)
         pageCount++
         generation++
+        residentVersion++
         attach(i, p)
     }
 
@@ -111,6 +126,11 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
             savedRevisions.remove(removed)
             cleanHistoryFor(removed)
         }
+        evictedPages.remove(i)?.let {
+            savedRevisions.remove(it)
+            cleanHistoryFor(it)
+        }
+        shiftEvictedPages(i + 1, -1)
         val shifted = ArrayList<Pair<Int, PageContent>>()
         val it = residentMap.iterator()
         while (it.hasNext()) {
@@ -125,6 +145,7 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
         }
         pageCount--
         generation++
+        residentVersion++
     }
 
     fun indexOf(p: PageContent): Int {
@@ -137,7 +158,7 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
     fun undo(): PageContent? {
         while (order.isNotEmpty()) {
             val p = order.removeAt(order.size - 1)
-            if (indexOf(p) == -1) continue
+            if (indexOf(p) == -1 && !restoreEvicted(p)) continue
             if (p.undo()) {
                 redoOrder.add(p)
                 return p
@@ -149,7 +170,7 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
     fun redo(): PageContent? {
         while (redoOrder.isNotEmpty()) {
             val p = redoOrder.removeAt(redoOrder.size - 1)
-            if (indexOf(p) == -1) continue
+            if (indexOf(p) == -1 && !restoreEvicted(p)) continue
             if (p.redo()) {
                 order.add(p)
                 if (order.size > 500) {
@@ -164,7 +185,7 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
     fun canUndo(): Boolean {
         for (i in order.indices.reversed()) {
             val p = order[i]
-            if (indexOf(p) != -1 && p.canUndo()) return true
+            if ((indexOf(p) != -1 || isEvicted(p)) && p.canUndo()) return true
         }
         return false
     }
@@ -172,7 +193,7 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
     fun canRedo(): Boolean {
         for (i in redoOrder.indices.reversed()) {
             val p = redoOrder[i]
-            if (indexOf(p) != -1 && p.canRedo()) return true
+            if ((indexOf(p) != -1 || isEvicted(p)) && p.canRedo()) return true
         }
         return false
     }
@@ -205,5 +226,44 @@ class PageStack(var pageCount: Int, val pageW: Float, val pageH: Float, val gap:
                 itRedo.remove()
             }
         }
+    }
+
+    private fun shiftEvictedPages(fromIndex: Int, delta: Int) {
+        if (evictedPages.isEmpty()) return
+        val shifted = LinkedHashMap<Int, PageContent>()
+        for ((index, page) in evictedPages) {
+            shifted[if (index >= fromIndex) index + delta else index] = page
+        }
+        evictedPages.clear()
+        evictedPages.putAll(shifted)
+    }
+
+    private fun trimEvictedPages() {
+        while (evictedPages.size > MAX_RESIDENT) {
+            val iterator = evictedPages.entries.iterator()
+            if (!iterator.hasNext()) return
+            val page = iterator.next().value
+            iterator.remove()
+            savedRevisions.remove(page)
+            cleanHistoryFor(page)
+        }
+    }
+
+    fun trimEvictedHistory() {
+        while (evictedPages.isNotEmpty()) {
+            val iterator = evictedPages.entries.iterator()
+            val page = iterator.next().value
+            iterator.remove()
+            savedRevisions.remove(page)
+            cleanHistoryFor(page)
+        }
+    }
+
+    private fun isEvicted(page: PageContent): Boolean = evictedPages.values.any { it === page }
+
+    private fun restoreEvicted(page: PageContent): Boolean {
+        val index = evictedPages.entries.firstOrNull { it.value === page }?.key ?: return false
+        attach(index, page)
+        return true
     }
 }

@@ -52,6 +52,7 @@ import io.github.fadhil_sabar.tulis.model.Tool
 import io.github.fadhil_sabar.tulis.shape.ShapeKind
 import io.github.fadhil_sabar.tulis.storage.ImageStore
 import io.github.fadhil_sabar.tulis.storage.NotebookRepository
+import io.github.fadhil_sabar.tulis.storage.PageLoadResult
 import io.github.fadhil_sabar.tulis.ui.ExportProgressDialog
 import io.github.fadhil_sabar.tulis.ui.Fonts
 import io.github.fadhil_sabar.tulis.ui.Icon
@@ -115,6 +116,12 @@ class EditorActivity : Activity() {
     private var tabletBottomRow: LinearLayout? = null
     private var tabletToolDock: ToolDock = ToolDock.TOP
     private var tabletThumbListContainer: LinearLayout? = null
+    private val tabletRailHighlights = mutableMapOf<Int, FrameLayout>()
+    private val tabletRailBadges = mutableMapOf<Int, TextView>()
+    private val tabletRailImages = mutableMapOf<Int, Pair<ImageView, TextView>>()
+    private var tabletRailCurrentIndex = -1
+    private val thumbnailTokens = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+    private var nextThumbnailToken = 0L
     private var tabletSideColorViews = mutableMapOf<Int, View>()
     private var tabletSideSlider: SketchSlider? = null
     private var tabletSideSwitchBtn: FrameLayout? = null
@@ -130,6 +137,7 @@ class EditorActivity : Activity() {
     private var isPanelCollapsed: Boolean = false
     private var isRailHidden: Boolean = false
     private var isMetaDirty: Boolean = false
+    private var isCurrentPageLoadFailed = false
     private val thumbMemoryCache = object : LruCache<String, Bitmap>(32) {}
     private val thumbExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
 
@@ -157,6 +165,22 @@ class EditorActivity : Activity() {
     private var lastSavedRevision: Int = -1
     private var pageStack: PageStack? = null
     private val loadingPages = mutableSetOf<Int>()
+    private val pendingPageEvictions = mutableSetOf<PageContent>()
+    private var pageWindowFirst = 0
+    private var pageWindowLast = -1
+    @Volatile private var pageStructureGeneration = 0
+    private var saveFailureShown = false
+    private var pageSaveFailed = false
+    private var metaSaveFailed = false
+    private var saveRetryDelayMs = 1000L
+    private var isPageMutationPending = false
+    private val inFlightPageRevisions = java.util.IdentityHashMap<PageContent, Int>()
+    private val failedPageSaves = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<PageContent, Boolean>())
+    private var isExitSavePending = false
+    private var exitSaveCompleted = false
+    private var skipSavingOnExit = false
+    private var pendingThumbnailRenders = 0
+    private var exitBarrierScheduled = false
     private var lastZoomPct: Int = -1
     private var pillZoomPct: Int = -1
 
@@ -169,6 +193,11 @@ class EditorActivity : Activity() {
             flushAutosave(immediateThumb = false)
         }
     }
+    private val saveRetryRunnable = Runnable {
+        saveRetryDelayMs = (saveRetryDelayMs * 2).coerceAtMost(30_000L)
+        flushAutosave(immediateThumb = false)
+    }
+    private val saveMetaRunnable = Runnable { writeMeta() }
 
     private var optionsPopup: PopupWindow? = null
 
@@ -248,19 +277,10 @@ class EditorActivity : Activity() {
             canvasView.setStack(s)
             val windowStart = (currentPageIndex - 1).coerceAtLeast(0)
             val windowEnd = (currentPageIndex + 1).coerceAtMost(currentMeta.pageCount - 1)
+            pageWindowFirst = windowStart
+            pageWindowLast = windowEnd
             for (idx in windowStart..windowEnd) {
-                if (s.get(idx) == null && !loadingPages.contains(idx)) {
-                    loadingPages.add(idx)
-                    val genAtRequest = s.generation
-                    repo.loadPage(notebookId, idx) { loaded ->
-                        loadingPages.remove(idx)
-                        if (s.generation == genAtRequest && s.get(idx) == null && loaded != null) {
-                            s.attach(idx, loaded)
-                            ensurePageThumb(idx, loaded)
-                            canvasView.invalidatePages()
-                        }
-                    }
-                }
+                requestPagedPageLoad(idx, s)
             }
             canvasView.post {
                 canvasView.scrollToPage(currentMeta.lastPage)
@@ -287,6 +307,10 @@ class EditorActivity : Activity() {
         tabletToolPanel = null
         tabletBottomRow = null
         tabletThumbListContainer = null
+        tabletRailHighlights.clear()
+        tabletRailBadges.clear()
+        tabletRailImages.clear()
+        tabletRailCurrentIndex = -1
         tabletBtnDeletePage = null
         tabletSideSwitchBtn = null
         tabletSideKnob = null
@@ -405,6 +429,7 @@ class EditorActivity : Activity() {
             }
             listener = object : CanvasListener {
                 override fun onContentChanged() {
+                    if (isCurrentPageLoadFailed) return
                     isMetaDirty = true
                     scheduleAutosave()
                     minimapView?.refresh()
@@ -443,36 +468,22 @@ class EditorActivity : Activity() {
 
                 override fun onPageWindowChanged(first: Int, last: Int) {
                     val s = pageStack ?: return
+                    pageWindowFirst = first
+                    pageWindowLast = last
                     for (idx in first..last) {
-                        if (s.get(idx) == null && !loadingPages.contains(idx)) {
-                            loadingPages.add(idx)
-                            val genAtRequest = s.generation
-                            repo.loadPage(notebookId, idx) { loaded ->
-                                loadingPages.remove(idx)
-                                if (s.generation == genAtRequest && s.get(idx) == null && loaded != null) {
-                                    s.attach(idx, loaded)
-                                    ensurePageThumb(idx, loaded)
-                                    canvasView.invalidatePages()
-                                }
-                            }
-                        }
+                        requestPagedPageLoad(idx, s)
                     }
                     val dirtyList = s.dirtyPages().toMap()
                     for (idx in s.residentIndices()) {
                         if (idx < first - 1 || idx > last + 1) {
                             val dirtyPage = dirtyList[idx]
                             if (dirtyPage != null) {
-                                repo.savePageAsync(notebookId, idx, dirtyPage.snapshot())
-                                val bmp = canvasView.renderPageThumbnail(dirtyPage, 192)
-                                if (idx == 0) {
-                                    repo.saveThumbAsync(notebookId, bmp)
-                                }
-                                repo.savePageThumbAsync(notebookId, idx, bmp)
-                                thumbMemoryCache.put("${notebookId}_$idx", bmp)
-                                s.markSaved(dirtyPage)
+                                pendingPageEvictions.add(dirtyPage)
+                                savePageSnapshot(idx, dirtyPage, s)
+                            } else {
+                                s.evict(idx)
+                                canvasView.invalidatePages()
                             }
-                            s.evict(idx)
-                            canvasView.invalidatePages()
                         }
                     }
                 }
@@ -488,6 +499,7 @@ class EditorActivity : Activity() {
         }
 
         setContentView(rootLayout)
+        canvasView.isEnabled = !isPageMutationPending && !isCurrentPageLoadFailed
         updateUndoRedoState()
     }
 
@@ -911,8 +923,7 @@ class EditorActivity : Activity() {
             isFocusable = true
             contentDescription = "Kembali ke beranda"
             setOnClickListener {
-                flushAutosave(immediateThumb = true)
-                finish()
+                requestExitAfterSave()
             }
         }
         val backIcon = IconView(this).apply {
@@ -1265,8 +1276,7 @@ class EditorActivity : Activity() {
             isFocusable = true
             contentDescription = "Kembali ke beranda"
             setOnClickListener {
-                flushAutosave(immediateThumb = true)
-                finish()
+                requestExitAfterSave()
             }
         }
         val backIcon = IconView(this).apply {
@@ -1820,7 +1830,17 @@ class EditorActivity : Activity() {
     private fun refreshTabletPageRail() {
         val list = tabletThumbListContainer ?: return
         val m = meta ?: return
+        if (list.childCount == m.pageCount) {
+            updateTabletRailItem(tabletRailCurrentIndex, false)
+            updateTabletRailItem(currentPageIndex, true)
+            tabletRailCurrentIndex = currentPageIndex
+            return
+        }
         list.removeAllViews()
+        tabletRailHighlights.clear()
+        tabletRailBadges.clear()
+        tabletRailImages.clear()
+        tabletRailCurrentIndex = currentPageIndex
 
         for (i in 0 until m.pageCount) {
             val isCurrent = i == currentPageIndex
@@ -1830,6 +1850,7 @@ class EditorActivity : Activity() {
                 isClickable = true
                 isFocusable = true
                 contentDescription = "Halaman ${i + 1}${if (isCurrent) ", aktif" else ""}"
+                tag = i
                 setOnClickListener {
                     if (currentPageIndex != i) {
                         switchPage(i)
@@ -1851,6 +1872,7 @@ class EditorActivity : Activity() {
                     null
                 }
             }
+            tabletRailHighlights[i] = cardContainer
 
             val thumbCard = FrameLayout(this).apply {
                 val baseDraw = SketchDrawable(
@@ -1876,6 +1898,7 @@ class EditorActivity : Activity() {
                 gravity = Gravity.CENTER
             }
             thumbCard.addView(numPlaceholder, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+            tabletRailImages[i] = thumbImg to numPlaceholder
 
             loadPageThumbnailAsync(i, thumbImg, numPlaceholder)
 
@@ -1903,6 +1926,7 @@ class EditorActivity : Activity() {
                     setPadding(dp(10f), 0, dp(10f), 0)
                 }
             }
+            tabletRailBadges[i] = numBadge
             val numLp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = if (isCurrent) dp(4f) else dp(2f)
             }
@@ -1915,6 +1939,36 @@ class EditorActivity : Activity() {
         }
     }
 
+    private fun updateTabletRailItem(index: Int, isCurrent: Boolean) {
+        if (index < 0) return
+        tabletRailHighlights[index]?.background = if (isCurrent) {
+            SketchDrawable(
+                fill = Palette.YELLOW,
+                stroke = Palette.INK,
+                strokeWidthDp = 2.5f,
+                shadowOffsetDp = 0f,
+                cornerDp = 6f
+            )
+        } else {
+            null
+        }
+        tabletRailBadges[index]?.let { badge ->
+            badge.background = if (isCurrent) {
+                SketchDrawable(
+                    fill = Palette.YELLOW,
+                    stroke = Palette.INK,
+                    strokeWidthDp = 2f,
+                    shadowOffsetDp = 0f,
+                    cornerDp = 8f
+                )
+            } else {
+                null
+            }
+            badge.setPadding(if (isCurrent) dp(10f) else 0, 0, if (isCurrent) dp(10f) else 0, 0)
+        }
+        tabletThumbListContainer?.getChildAt(index)?.contentDescription = "Halaman ${index + 1}${if (isCurrent) ", aktif" else ""}"
+    }
+
     private fun loadExportThumb(index: Int, imageView: ImageView, placeholder: TextView) {
         loadPageThumbnailAsync(index, imageView, placeholder) {
             mainHandler.post {
@@ -1924,10 +1978,15 @@ class EditorActivity : Activity() {
                     ensurePageThumb(index, resident)
                     loadPageThumbnailAsync(index, imageView, placeholder)
                 } else {
-                    repo.loadPage(notebookId, index) { page ->
-                        if (isFinishing || isDestroyed) return@loadPage
-                        ensurePageThumb(index, page)
-                        loadPageThumbnailAsync(index, imageView, placeholder)
+                    repo.loadPageResult(notebookId, index) { result ->
+                        if (isFinishing || isDestroyed) return@loadPageResult
+                        when (result) {
+                            is PageLoadResult.Loaded -> {
+                                ensurePageThumb(index, result.page)
+                                loadPageThumbnailAsync(index, imageView, placeholder)
+                            }
+                            is PageLoadResult.Failed -> Toast.makeText(this, "Gagal memuat thumbnail halaman.", Toast.LENGTH_LONG).show()
+                        }
                     }
                 }
             }
@@ -1945,12 +2004,19 @@ class EditorActivity : Activity() {
 
         imageView.setImageBitmap(null)
         placeholder.visibility = View.VISIBLE
-        imageView.tag = cacheKey
+        val requestToken = Any()
+        imageView.tag = requestToken
+        val generation = pageStructureGeneration
 
         thumbExecutor.execute {
+            if (pageStructureGeneration != generation) return@execute
             val file = repo.pageThumbFile(notebookId, index)
             if (!file.exists()) {
-                onMissing?.invoke()
+                if (pageStructureGeneration == generation) {
+                    mainHandler.post {
+                        if (!isFinishing && !isDestroyed && pageStructureGeneration == generation && imageView.tag === requestToken) onMissing?.invoke()
+                    }
+                }
                 return@execute
             }
 
@@ -1973,10 +2039,12 @@ class EditorActivity : Activity() {
             } catch (t: Throwable) {
                 null
             } ?: return@execute
+            if (pageStructureGeneration != generation) return@execute
 
             mainHandler.post {
+                if (isFinishing || isDestroyed || pageStructureGeneration != generation || imageView.tag !== requestToken) return@post
                 thumbMemoryCache.put(cacheKey, bitmap)
-                if (imageView.tag == cacheKey) {
+                if (imageView.tag === requestToken) {
                     imageView.setImageBitmap(bitmap)
                     placeholder.visibility = View.GONE
                 }
@@ -3916,21 +3984,30 @@ class EditorActivity : Activity() {
 
     private fun addNewPage() {
         val m = meta ?: return
+        if (isPageMutationPending) return
         if (m.mode == NoteMode.PAGED) {
             val s = pageStack ?: return
             flushAutosave(immediateThumb = false)
             val newIndex = m.pageCount
-            m.pageCount += 1
-            m.lastPage = newIndex
-            saveMeta()
             val newPage = PageContent()
-            repo.insertPage(notebookId, newIndex, m.pageCount, newPage)
-            s.insertAt(newIndex, newPage)
-            canvasView.scrollToPage(newIndex)
-            updatePageIndicator()
-            rootLayout.announceForAccessibility("Halaman ${currentPageIndex + 1} dari ${m.pageCount}")
-            if (isTablet) {
-                refreshTabletPageRail()
+            invalidatePageThumbnails()
+            isPageMutationPending = true
+            canvasView.isEnabled = false
+            repo.insertPage(notebookId, newIndex, m.pageCount + 1, newPage) { ok ->
+                isPageMutationPending = false
+                canvasView.isEnabled = !isCurrentPageLoadFailed
+                if (!ok || pageStack !== s || meta !== m) {
+                    Toast.makeText(this, "Gagal menambah halaman.", Toast.LENGTH_LONG).show()
+                    return@insertPage
+                }
+                m.pageCount += 1
+                m.lastPage = newIndex
+                saveMeta()
+                s.insertAt(newIndex, newPage)
+                canvasView.scrollToPage(newIndex)
+                updatePageIndicator()
+                rootLayout.announceForAccessibility("Halaman ${currentPageIndex + 1} dari ${m.pageCount}")
+                if (isTablet) refreshTabletPageRail()
             }
             return
         }
@@ -4031,97 +4108,177 @@ class EditorActivity : Activity() {
 
     private fun executeDeleteCurrentPage() {
         val m = meta ?: return
-        if (m.pageCount <= 1) return
+        if (m.pageCount <= 1 || isPageMutationPending) return
         if (m.mode == NoteMode.PAGED) {
             val s = pageStack ?: return
             flushAutosave(immediateThumb = false)
             val deleteIdx = currentPageIndex
-            val deletedSnapshot = s.get(deleteIdx)?.snapshot() ?: PageContent()
+            val deletedPage = s.get(deleteIdx) ?: run {
+                Toast.makeText(this, "Tunggu halaman selesai dimuat.", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val deletedSnapshot = deletedPage.snapshot()
             val prevPageCount = m.pageCount
-            repo.deletePage(notebookId, deleteIdx, prevPageCount)
+            invalidatePageThumbnails()
+            isPageMutationPending = true
+            canvasView.isEnabled = false
+            repo.deletePage(notebookId, deleteIdx, prevPageCount) { deleted ->
+                isPageMutationPending = false
+                canvasView.isEnabled = !isCurrentPageLoadFailed
+                if (!deleted || pageStack !== s || meta !== m) {
+                    Toast.makeText(this, "Gagal menghapus halaman.", Toast.LENGTH_LONG).show()
+                    return@deletePage
+                }
+                failedPageSaves.remove(deletedPage)
+                pageSaveFailed = failedPageSaves.isNotEmpty()
+                clearSaveFailureIfRecovered()
+                m.pageCount -= 1
+                s.removeAt(deleteIdx)
+                val nextIdx = if (deleteIdx >= m.pageCount) m.pageCount - 1 else deleteIdx
+                currentPageIndex = nextIdx
+                m.lastPage = nextIdx
+                saveMeta()
+                canvasView.scrollToPage(nextIdx)
+                updatePageIndicator()
+                rootLayout.announceForAccessibility("Halaman ${currentPageIndex + 1} dari ${m.pageCount}")
+                if (isTablet) refreshTabletPageRail()
+                UndoBar.show(rootLayout, "Halaman dihapus", onUndo = {
+                    val curMeta = meta ?: return@show
+                    val curStack = pageStack ?: return@show
+                    if (isPageMutationPending) return@show
+                    val restoredCount = curMeta.pageCount + 1
+                    invalidatePageThumbnails()
+                    isPageMutationPending = true
+                    canvasView.isEnabled = false
+                    repo.insertPage(notebookId, deleteIdx, restoredCount, deletedSnapshot) { restored ->
+                        isPageMutationPending = false
+                        canvasView.isEnabled = !isCurrentPageLoadFailed
+                        if (!restored || pageStack !== curStack || meta !== curMeta) {
+                            Toast.makeText(this, "Gagal memulihkan halaman.", Toast.LENGTH_LONG).show()
+                            return@insertPage
+                        }
+                        curStack.insertAt(deleteIdx, deletedSnapshot)
+                        curMeta.pageCount = restoredCount
+                        curMeta.lastPage = deleteIdx
+                        saveMeta()
+                        currentPageIndex = deleteIdx
+                        canvasView.scrollToPage(deleteIdx)
+                        updatePageIndicator()
+                        rootLayout.announceForAccessibility("Halaman ${currentPageIndex + 1} dari ${curMeta.pageCount}")
+                        if (isTablet) refreshTabletPageRail()
+                    }
+                })
+            }
+            return
+        }
+        val deleteIdx = currentPageIndex
+        val deletedPage = canvasView.getPage() ?: run {
+            Toast.makeText(this, "Tunggu halaman selesai dimuat.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val deletedSnapshot = deletedPage.snapshot()
+        val prevPageCount = m.pageCount
+        invalidatePageThumbnails()
+        isPageMutationPending = true
+        canvasView.isEnabled = false
+        repo.deletePage(notebookId, deleteIdx, prevPageCount) { deleted ->
+            isPageMutationPending = false
+            canvasView.isEnabled = !isCurrentPageLoadFailed
+            if (!deleted || meta !== m) {
+                Toast.makeText(this, "Gagal menghapus halaman.", Toast.LENGTH_LONG).show()
+                return@deletePage
+            }
+            failedPageSaves.remove(deletedPage)
+            pageSaveFailed = failedPageSaves.isNotEmpty()
+            clearSaveFailureIfRecovered()
             m.pageCount -= 1
-            s.removeAt(deleteIdx)
             val nextIdx = if (deleteIdx >= m.pageCount) m.pageCount - 1 else deleteIdx
             currentPageIndex = nextIdx
             m.lastPage = nextIdx
             saveMeta()
-            canvasView.scrollToPage(nextIdx)
+            canvasView.setPage(null)
+            loadPage(nextIdx)
             updatePageIndicator()
             rootLayout.announceForAccessibility("Halaman ${currentPageIndex + 1} dari ${m.pageCount}")
-            repo.afterPending {
-                thumbMemoryCache.evictAll()
-                if (isTablet) {
-                    refreshTabletPageRail()
-                }
-            }
+            if (isTablet) refreshTabletPageRail()
             UndoBar.show(rootLayout, "Halaman dihapus", onUndo = {
                 val curMeta = meta ?: return@show
-                val curStack = pageStack ?: return@show
+                if (isPageMutationPending) return@show
                 val restoredCount = curMeta.pageCount + 1
-                repo.insertPage(notebookId, deleteIdx, restoredCount, deletedSnapshot)
-                curStack.insertAt(deleteIdx, deletedSnapshot)
-                curMeta.pageCount = restoredCount
-                curMeta.lastPage = deleteIdx
-                saveMeta()
-                currentPageIndex = deleteIdx
-                canvasView.scrollToPage(deleteIdx)
-                updatePageIndicator()
-                rootLayout.announceForAccessibility("Halaman ${currentPageIndex + 1} dari ${curMeta.pageCount}")
-                repo.afterPending {
-                    thumbMemoryCache.evictAll()
-                    if (isTablet) {
-                        refreshTabletPageRail()
+                invalidatePageThumbnails()
+                isPageMutationPending = true
+                canvasView.isEnabled = false
+                repo.insertPage(notebookId, deleteIdx, restoredCount, deletedSnapshot) { restored ->
+                    isPageMutationPending = false
+                    canvasView.isEnabled = !isCurrentPageLoadFailed
+                    if (!restored || meta !== curMeta) {
+                        Toast.makeText(this, "Gagal memulihkan halaman.", Toast.LENGTH_LONG).show()
+                        return@insertPage
                     }
+                    curMeta.pageCount = restoredCount
+                    curMeta.lastPage = deleteIdx
+                    saveMeta()
+                    currentPageIndex = deleteIdx
+                    canvasView.setPage(null)
+                    loadPage(deleteIdx)
+                    updatePageIndicator()
+                    rootLayout.announceForAccessibility("Halaman ${currentPageIndex + 1} dari ${curMeta.pageCount}")
+                    if (isTablet) refreshTabletPageRail()
                 }
             })
-            return
         }
-        val deleteIdx = currentPageIndex
-        val deletedSnapshot = canvasView.getPage()?.snapshot() ?: PageContent()
-        val prevPageCount = m.pageCount
-        repo.deletePage(notebookId, deleteIdx, prevPageCount)
-        m.pageCount -= 1
-        val nextIdx = if (deleteIdx >= m.pageCount) m.pageCount - 1 else deleteIdx
-        currentPageIndex = nextIdx
-        m.lastPage = nextIdx
-        saveMeta()
-        canvasView.setPage(null)
-        loadPage(nextIdx)
-        updatePageIndicator()
-        rootLayout.announceForAccessibility("Halaman ${currentPageIndex + 1} dari ${m.pageCount}")
-        if (isTablet) {
-            refreshTabletPageRail()
-        }
-        UndoBar.show(rootLayout, "Halaman dihapus", onUndo = {
-            val curMeta = meta ?: return@show
-            val restoredCount = curMeta.pageCount + 1
-            repo.insertPage(notebookId, deleteIdx, restoredCount, deletedSnapshot)
-            curMeta.pageCount = restoredCount
-            curMeta.lastPage = deleteIdx
-            saveMeta()
-            currentPageIndex = deleteIdx
-            canvasView.setPage(null)
-            loadPage(deleteIdx)
-            updatePageIndicator()
-            rootLayout.announceForAccessibility("Halaman ${currentPageIndex + 1} dari ${curMeta.pageCount}")
-            if (isTablet) {
-                refreshTabletPageRail()
+    }
+
+    private fun requestPagedPageLoad(index: Int, stack: PageStack) {
+        if (stack.get(index) != null || loadingPages.contains(index)) return
+        loadingPages.add(index)
+        val genAtRequest = stack.generation
+        repo.loadPageResult(notebookId, index) { result ->
+            loadingPages.remove(index)
+            if (pageStack !== stack) return@loadPageResult
+            if (stack.generation != genAtRequest) {
+                if (index in pageWindowFirst..pageWindowLast && index in 0 until stack.pageCount) {
+                    requestPagedPageLoad(index, stack)
+                }
+                return@loadPageResult
             }
-        })
+            when (result) {
+                is PageLoadResult.Loaded -> {
+                    if (stack.get(index) == null) {
+                        val attached = stack.attach(index, result.page)
+                        ensurePageThumb(index, attached)
+                        canvasView.invalidatePages()
+                    }
+                }
+                is PageLoadResult.Failed -> Toast.makeText(this, "Gagal memuat halaman. Data asli tetap tersimpan.", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun loadPage(index: Int) {
         pageLoadToken++
         val token = pageLoadToken
-        repo.loadPage(notebookId, index) { loadedPage ->
-            if (token != pageLoadToken) return@loadPage
-            lastSavedRevision = loadedPage?.revision ?: -1
-            canvasView.setPage(loadedPage)
-            if (meta?.mode == NoteMode.PAGED) {
-                canvasView.fitPage()
+        isCurrentPageLoadFailed = false
+        canvasView.isEnabled = false
+        repo.loadPageResult(notebookId, index) { result ->
+            if (token != pageLoadToken) return@loadPageResult
+            when (result) {
+                is PageLoadResult.Loaded -> {
+                    isCurrentPageLoadFailed = false
+                    canvasView.isEnabled = true
+                    lastSavedRevision = result.page.revision
+                    canvasView.setPage(result.page)
+                    if (meta?.mode == NoteMode.PAGED) {
+                        canvasView.fitPage()
+                    }
+                    updateUndoRedoState()
+                    minimapView?.refresh()
+                }
+                is PageLoadResult.Failed -> {
+                    isCurrentPageLoadFailed = true
+                    Toast.makeText(this, "Gagal memuat halaman. Data asli tetap tersimpan.", Toast.LENGTH_LONG).show()
+                }
             }
-            updateUndoRedoState()
-            minimapView?.refresh()
         }
     }
 
@@ -4261,8 +4418,8 @@ class EditorActivity : Activity() {
                     m.lastPage = currentPageIndex
                     isMetaDirty = true
                     saveMeta()
+                    invalidatePageThumbnails()
                     repo.deleteAllThumbsAsync(notebookId, count)
-                    thumbMemoryCache.evictAll()
                     recreate()
                 }
                 .show()
@@ -4272,7 +4429,14 @@ class EditorActivity : Activity() {
                 finish()
                 return
             }
-            repo.loadPage(notebookId, i) { p ->
+            repo.loadPageResult(notebookId, i) { result ->
+                val p = when (result) {
+                    is PageLoadResult.Loaded -> result.page
+                    is PageLoadResult.Failed -> {
+                        Toast.makeText(this, "Gagal memeriksa orientasi halaman.", Toast.LENGTH_LONG).show()
+                        return@loadPageResult
+                    }
+                }
                 var out = false
                 for (st in p.strokes) {
                     if (st.worldBounds(box) && (box.right > newW || box.bottom > newH)) {
@@ -4306,15 +4470,113 @@ class EditorActivity : Activity() {
     }
 
     private fun ensurePageThumb(idx: Int, page: PageContent) {
-        if (repo.pageThumbFile(notebookId, idx).exists()) return
-        val bmp = canvasView.renderPageThumbnail(page, 192)
-        if (idx == 0) repo.saveThumbAsync(notebookId, bmp)
-        repo.savePageThumbAsync(notebookId, idx, bmp)
-        thumbMemoryCache.put("${notebookId}_$idx", bmp)
-        if (isTablet) refreshTabletPageRail()
+        renderAndSavePageThumbnail(idx, page.snapshot(), onlyIfMissing = true)
+    }
+
+    private fun renderAndSavePageThumbnail(index: Int, snapshot: PageContent, onlyIfMissing: Boolean) {
+        val generation = pageStructureGeneration
+        val token = ++nextThumbnailToken
+        thumbnailTokens[index] = token
+        val imageProvider = ImageStore.provider(repo.imageDir(notebookId))
+        val currentMeta = meta ?: return
+        val isInfinite = currentMeta.mode == NoteMode.INFINITE
+        val pageW = currentMeta.orientation.pageW
+        val pageH = currentMeta.orientation.pageH
+        pendingThumbnailRenders++
+        thumbExecutor.execute {
+            val bmp = if (onlyIfMissing && repo.pageThumbFile(notebookId, index).exists()) {
+                null
+            } else {
+                runCatching {
+                    if (isInfinite) {
+                        canvasView.renderInfiniteThumbnailSnapshot(snapshot, 192, imageProvider)
+                    } else {
+                        canvasView.renderPageThumbnailSnapshot(snapshot, 192, imageProvider, pageW, pageH)
+                    }
+                }.getOrNull()
+            }
+            mainHandler.post {
+                if (bmp != null && !isDestroyed && !skipSavingOnExit && pageStructureGeneration == generation && thumbnailTokens[index] == token) {
+                    if (index == 0) repo.saveThumbAsync(notebookId, bmp)
+                    repo.savePageThumbAsync(notebookId, index, bmp)
+                    if (!isFinishing) {
+                        thumbMemoryCache.put("${notebookId}_$index", bmp)
+                        tabletRailImages[index]?.let { (image, placeholder) ->
+                            image.setImageBitmap(bmp)
+                            placeholder.visibility = View.GONE
+                        }
+                    }
+                }
+                pendingThumbnailRenders = (pendingThumbnailRenders - 1).coerceAtLeast(0)
+                if (isExitSavePending && pendingThumbnailRenders == 0) checkExitSaveResults()
+            }
+        }
+    }
+
+    private fun invalidatePageThumbnails() {
+        pageStructureGeneration++
+        thumbnailTokens.clear()
+        thumbMemoryCache.evictAll()
+    }
+
+    private fun savePageSnapshot(index: Int, page: PageContent, stack: PageStack? = null) {
+        if (index < 0) return
+        val revision = page.revision
+        if (inFlightPageRevisions[page] == revision) return
+        inFlightPageRevisions[page] = revision
+        val snapshot = page.snapshot()
+        repo.savePageAsync(notebookId, index, page) { ok ->
+            if (isDestroyed) return@savePageAsync
+            if (inFlightPageRevisions[page] == revision) inFlightPageRevisions.remove(page)
+            if (ok) {
+                failedPageSaves.remove(page)
+                pageSaveFailed = failedPageSaves.isNotEmpty()
+                clearSaveFailureIfRecovered()
+                if ((stack?.indexOf(page) ?: -1) >= 0) stack?.markSaved(page, revision)
+                if (page.revision == revision && currentPageIndex == index && meta?.mode == NoteMode.INFINITE) {
+                    lastSavedRevision = revision
+                }
+                if (pendingPageEvictions.remove(page)) {
+                    val s = pageStack
+                    val currentIndex = s?.indexOf(page) ?: -1
+                    if (s != null && currentIndex >= 0 && (currentIndex < pageWindowFirst || currentIndex > pageWindowLast) && page.revision == revision) {
+                        s.evict(currentIndex)
+                        canvasView.invalidatePages()
+                    } else if (s != null && currentIndex >= 0 && page.revision != revision) {
+                        if (currentIndex < pageWindowFirst || currentIndex > pageWindowLast) pendingPageEvictions.add(page)
+                        savePageSnapshot(currentIndex, page, s)
+                    }
+                }
+                if (page.revision != revision) scheduleAutosave()
+            } else {
+                failedPageSaves.add(page)
+                pageSaveFailed = true
+                showSaveFailure()
+            }
+        }
+        renderAndSavePageThumbnail(index, snapshot, onlyIfMissing = false)
+    }
+
+    private fun showSaveFailure() {
+        if (isFinishing || isDestroyed || isExitSavePending) return
+        if (!saveFailureShown) {
+            saveFailureShown = true
+            Toast.makeText(this, "Gagal menyimpan. Tulis akan mencoba lagi.", Toast.LENGTH_LONG).show()
+        }
+        mainHandler.removeCallbacks(saveRetryRunnable)
+        mainHandler.postDelayed(saveRetryRunnable, saveRetryDelayMs)
+    }
+
+    private fun clearSaveFailureIfRecovered() {
+        if (!pageSaveFailed && !metaSaveFailed) {
+            saveFailureShown = false
+            saveRetryDelayMs = 1000L
+            mainHandler.removeCallbacks(saveRetryRunnable)
+        }
     }
 
     private fun flushAutosave(immediateThumb: Boolean) {
+        if (isPageMutationPending) return
         canvasView.commitPendingShape()
         mainHandler.removeCallbacks(autosaveRunnable)
         isAutosavePending = false
@@ -4325,39 +4587,20 @@ class EditorActivity : Activity() {
             val dirty = s.dirtyPages()
             if (dirty.isNotEmpty()) {
                 for ((idx, p) in dirty) {
-                    repo.savePageAsync(notebookId, idx, p.snapshot())
-                    val bmp = canvasView.renderPageThumbnail(p, 192)
-                    if (idx == 0) {
-                        repo.saveThumbAsync(notebookId, bmp)
-                    }
-                    repo.savePageThumbAsync(notebookId, idx, bmp)
-                    thumbMemoryCache.put("${notebookId}_$idx", bmp)
-                    s.markSaved(p)
-                }
-                if (isTablet) {
-                    refreshTabletPageRail()
+                    savePageSnapshot(idx, p, s)
                 }
             }
+            saveMeta()
+            return
+        }
+        if (isCurrentPageLoadFailed) {
             saveMeta()
             return
         }
         val page = canvasView.getPage()
         val currentRev = page?.revision
         if (page != null && currentRev != null && currentRev != lastSavedRevision) {
-            val snapshot = page.snapshot()
-            repo.savePageAsync(notebookId, currentPageIndex, snapshot)
-            lastSavedRevision = currentRev
-
-            val thumbBitmap = canvasView.renderThumbnail(192)
-            if (currentPageIndex == 0) {
-                repo.saveThumbAsync(notebookId, thumbBitmap)
-            }
-            repo.savePageThumbAsync(notebookId, currentPageIndex, thumbBitmap)
-            val cacheKey = "${notebookId}_$currentPageIndex"
-            thumbMemoryCache.put(cacheKey, thumbBitmap)
-            if (isTablet) {
-                refreshTabletPageRail()
-            }
+            savePageSnapshot(currentPageIndex, page)
         }
 
         saveMeta()
@@ -4575,6 +4818,12 @@ class EditorActivity : Activity() {
     }
 
     private fun saveMeta() {
+        mainHandler.removeCallbacks(saveMetaRunnable)
+        mainHandler.postDelayed(saveMetaRunnable, 300L)
+    }
+
+    private fun writeMeta() {
+        if (isPageMutationPending) return
         val m = meta ?: return
         if (isMetaDirty) {
             m.updatedAt = System.currentTimeMillis()
@@ -4587,7 +4836,16 @@ class EditorActivity : Activity() {
         } else {
             m.lastPage = currentPageIndex
         }
-        repo.saveMetaAsync(m)
+        repo.saveMetaAsync(m) { ok ->
+            if (isFinishing || isDestroyed) return@saveMetaAsync
+            if (ok) {
+                metaSaveFailed = false
+                clearSaveFailureIfRecovered()
+            } else {
+                metaSaveFailed = true
+                showSaveFailure()
+            }
+        }
     }
 
     private fun showRenameSketchDialog() {
@@ -4784,9 +5042,69 @@ class EditorActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
-    override fun onBackPressed() {
+    private fun requestExitAfterSave() {
+        if (isExitSavePending || isFinishing || isDestroyed) return
+        isExitSavePending = true
+        canvasView.isEnabled = false
+        mainHandler.removeCallbacks(saveRetryRunnable)
+        repo.afterPending {
+            if (!isDestroyed) beginExitSave()
+        }
+    }
+
+    private fun beginExitSave() {
+        if (isPageMutationPending) {
+            repo.afterPending {
+                if (!isDestroyed) beginExitSave()
+            }
+            return
+        }
+        mainHandler.removeCallbacks(autosaveRunnable)
+        mainHandler.removeCallbacks(saveMetaRunnable)
         flushAutosave(immediateThumb = true)
-        super.onBackPressed()
+        writeMeta()
+        checkExitSaveResults()
+    }
+
+    private fun checkExitSaveResults() {
+        if (!isExitSavePending || isDestroyed || pendingThumbnailRenders > 0 || exitBarrierScheduled) return
+        exitBarrierScheduled = true
+        repo.afterPending {
+            exitBarrierScheduled = false
+            if (!isExitSavePending || isDestroyed) return@afterPending
+            if (pendingThumbnailRenders > 0) {
+                checkExitSaveResults()
+                return@afterPending
+            }
+            if (pageSaveFailed || metaSaveFailed) {
+                showExitSaveFailureDialog()
+            } else {
+                isExitSavePending = false
+                exitSaveCompleted = true
+                finish()
+            }
+        }
+    }
+
+    private fun showExitSaveFailureDialog() {
+        isExitSavePending = false
+        canvasView.isEnabled = !isCurrentPageLoadFailed && !isPageMutationPending
+        AlertDialog.Builder(this)
+            .setTitle("Gagal menyimpan")
+            .setMessage("Perubahan belum tersimpan semua. Coba lagi atau keluar tanpa menyimpan.")
+            .setPositiveButton("Coba lagi") { _, _ -> requestExitAfterSave() }
+            .setNeutralButton("Keluar tanpa menyimpan") { _, _ ->
+                skipSavingOnExit = true
+                mainHandler.removeCallbacks(saveRetryRunnable)
+                finish()
+            }
+            .setNegativeButton("Tetap di editor") { _, _ -> scheduleAutosave() }
+            .setOnCancelListener { scheduleAutosave() }
+            .show()
+    }
+
+    override fun onBackPressed() {
+        requestExitAfterSave()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -4796,20 +5114,36 @@ class EditorActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        flushAutosave(immediateThumb = true)
-        repo.flush()
-        if (notebookId.isNotEmpty()) io.github.fadhil_sabar.tulis.storage.VaultSync.get(this).requestSync(listOf(notebookId))
+        if (!exitSaveCompleted && !skipSavingOnExit) {
+            flushAutosave(immediateThumb = true)
+            mainHandler.removeCallbacks(saveMetaRunnable)
+            writeMeta()
+        }
+        if (notebookId.isNotEmpty() && !skipSavingOnExit) {
+            val id = notebookId
+            val appContext = applicationContext
+            repo.afterPending {
+                if (!isPageMutationPending && !pageSaveFailed && !metaSaveFailed) {
+                    io.github.fadhil_sabar.tulis.storage.VaultSync.get(appContext).requestSync(listOf(id))
+                }
+            }
+        }
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_UI_HIDDEN) {
             ImageCache.trim()
+            pageStack?.trimEvictedHistory()
+            if (::canvasView.isInitialized) canvasView.trimMemory()
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(autosaveRunnable)
+        mainHandler.removeCallbacks(saveRetryRunnable)
+        mainHandler.removeCallbacks(saveMetaRunnable)
         exportCancel?.set(true)
         optionsPopup?.dismiss()
         thumbExecutor.shutdown()

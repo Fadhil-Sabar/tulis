@@ -4,6 +4,13 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 
 ## [Unreleased]
 
+### Diperbaiki
+- Autosave menjaga perubahan terbaru tetap tersimpan, dan urungkan atau ulangi tetap tersedia saat berpindah halaman.
+- Penyimpanan halaman lebih aman jika proses simpan terganggu, dan gambar pratinjau dibuat dari salinan catatan.
+- Kanvas melepas cache saat halaman tidak lagi digunakan atau sistem kekurangan memori. Penghapus dan laso kini lebih ringan pada halaman dengan banyak goresan.
+- Daftar notebook, folder, dan jumlah sampah dimuat tanpa menahan tampilan. Peta mini menghitung ulang batas isi hanya saat catatan berubah.
+- Font tulisan tetap tampil di Android 8.0 dan 8.1.
+
 ## [0.5.0] - 2026-12-02
 
 ### Ditambahkan
