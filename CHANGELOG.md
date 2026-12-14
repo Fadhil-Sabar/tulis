@@ -4,8 +4,11 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
 ### Diperbaiki
-- Autosave menjaga perubahan terbaru tetap tersimpan, dan urungkan atau ulangi tetap tersedia saat berpindah halaman.
+- Jika penyimpanan gagal saat keluar dari editor, kamu bisa mencoba lagi atau tetap di editor.
+- Urungkan dan ulangi tetap tersedia untuk maksimal 12 halaman yang sudah keluar dari tampilan, selama memori mencukupi.
 - Penyimpanan halaman lebih aman jika proses simpan terganggu, dan gambar pratinjau dibuat dari salinan catatan.
 - Kanvas melepas cache saat halaman tidak lagi digunakan atau sistem kekurangan memori. Penghapus dan laso kini lebih ringan pada halaman dengan banyak goresan.
 - Daftar notebook, folder, dan jumlah sampah dimuat tanpa menahan tampilan. Peta mini menghitung ulang batas isi hanya saat catatan berubah.
@@ -76,7 +79,8 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 - Publikasi catatan sebagai `.md` dan PNG ke vault, ganti nama catatan, penyelesaian konflik
 - Pulihkan notebook dari vault dan hapus dari vault
 
-[Unreleased]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Fadhil-Sabar/tulis/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Fadhil-Sabar/tulis/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Fadhil-Sabar/tulis/compare/v0.3.0...v0.4.0
