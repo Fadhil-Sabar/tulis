@@ -2,6 +2,8 @@ package io.github.fadhil_sabar.tulis.model
 
 import android.graphics.RectF
 import io.github.fadhil_sabar.tulis.ink.StrokeItem
+import java.util.Collections
+import java.util.IdentityHashMap
 
 enum class NoteMode { INFINITE, PAGED }
 enum class PaperStyle { PLAIN, DOTS, GRID, LINES }
@@ -26,6 +28,102 @@ data class NotebookMeta(
 )
 
 data class Folder(val id: String, var name: String, var parentId: String?, val createdAt: Long)
+
+private const val SMALL_INPUT = 4
+
+private fun <T : Any> identitySet(items: Collection<T>): MutableSet<T> {
+    val set = Collections.newSetFromMap(IdentityHashMap<T, Boolean>(items.size * 2))
+    set.addAll(items)
+    return set
+}
+
+private fun <T : Any> List<T>.indexLookup(queries: Int): (T) -> Int {
+    if (size <= SMALL_INPUT || queries <= SMALL_INPUT) return { indexOf(it) }
+    val positions = IdentityHashMap<T, Int>(size * 2)
+    for (i in indices) positions.putIfAbsent(this[i], i)
+    return { positions[it] ?: -1 }
+}
+
+private fun <T : Any> MutableList<T>.removeIdentity(items: List<T>) {
+    if (size <= SMALL_INPUT || items.size <= SMALL_INPUT) {
+        removeAll(items)
+        return
+    }
+    val set = identitySet(items)
+    removeAll { it in set }
+}
+
+private fun <T : Any> MutableList<T>.insertAscending(entries: List<Pair<Int, T>>) {
+    if (entries.size <= SMALL_INPUT) {
+        for (i in entries.indices) {
+            val entry = entries[i]
+            add(entry.first.coerceIn(0, size), entry.second)
+        }
+        return
+    }
+    val original = ArrayList(this)
+    val result = ArrayList<T>(original.size + entries.size)
+    val pending = ArrayList<T>()
+    var next = 0
+    for (i in entries.indices) {
+        val entry = entries[i]
+        val target = entry.first.coerceIn(0, original.size + i)
+        while (result.size < target) {
+            result.add(if (pending.isEmpty()) original[next++] else pending.removeAt(pending.size - 1))
+        }
+        pending.add(entry.second)
+    }
+    for (i in pending.indices.reversed()) {
+        result.add(pending[i])
+    }
+    while (next < original.size) {
+        result.add(original[next++])
+    }
+    clear()
+    addAll(result)
+}
+
+private fun <T : Any> MutableList<T>.removeAtIndices(entries: List<Pair<Int, T>>) {
+    if (entries.size <= SMALL_INPUT) {
+        for (i in entries.indices.reversed()) {
+            val idx = entries[i].first
+            if (idx in 0 until size) removeAt(idx)
+        }
+        return
+    }
+    val drop = BooleanArray(size)
+    for (entry in entries) {
+        if (entry.first in 0 until size) drop[entry.first] = true
+    }
+    val kept = ArrayList<T>(size)
+    for (i in indices) {
+        if (!drop[i]) kept.add(this[i])
+    }
+    clear()
+    addAll(kept)
+}
+
+private fun <T : Any> MutableList<T>.replaceIdentity(pairs: List<Pair<T, T>>, reverse: Boolean) {
+    val sources = pairs.map { if (reverse) it.second else it.first }
+    val targets = pairs.map { if (reverse) it.first else it.second }
+    val canUseIndex = size > SMALL_INPUT && sources.size > SMALL_INPUT && run {
+        val sourceSet = identitySet(sources)
+        sourceSet.size == sources.size && targets.none { it in sourceSet }
+    }
+    if (!canUseIndex) {
+        for (i in sources.indices) {
+            val idx = indexOf(sources[i])
+            if (idx >= 0) this[idx] = targets[i]
+        }
+        return
+    }
+    val positions = IdentityHashMap<T, Int>(size * 2)
+    for (i in indices) positions.putIfAbsent(this[i], i)
+    for (i in sources.indices) {
+        val idx = positions[sources[i]] ?: continue
+        this[idx] = targets[i]
+    }
+}
 
 class TextItem(
     var x: Float,
@@ -108,7 +206,7 @@ class PageContent {
             strokes.addAll(removed)
         }
         override fun redo() {
-            strokes.removeAll(removed)
+            strokes.removeIdentity(removed)
         }
     }
 
@@ -123,7 +221,7 @@ class PageContent {
             strokes.addAll(allRemoved)
         }
         override fun redo() {
-            strokes.removeAll(allRemoved)
+            strokes.removeIdentity(allRemoved)
         }
     }
 
@@ -169,9 +267,9 @@ class PageContent {
         val addedImages: List<ImageItem>
     ) : Action {
         override fun undo() {
-            strokes.removeAll(addedStrokes)
-            texts.removeAll(addedTexts)
-            images.removeAll(addedImages)
+            strokes.removeIdentity(addedStrokes)
+            texts.removeIdentity(addedTexts)
+            images.removeIdentity(addedImages)
         }
 
         override fun redo() {
@@ -206,39 +304,15 @@ class PageContent {
         val imageEntries: List<Pair<Int, ImageItem>>
     ) : Action {
         override fun undo() {
-            for (i in 0 until strokeEntries.size) {
-                val entry = strokeEntries[i]
-                strokes.add(entry.first.coerceIn(0, strokes.size), entry.second)
-            }
-            for (i in 0 until textEntries.size) {
-                val entry = textEntries[i]
-                texts.add(entry.first.coerceIn(0, texts.size), entry.second)
-            }
-            for (i in 0 until imageEntries.size) {
-                val entry = imageEntries[i]
-                images.add(entry.first.coerceIn(0, images.size), entry.second)
-            }
+            strokes.insertAscending(strokeEntries)
+            texts.insertAscending(textEntries)
+            images.insertAscending(imageEntries)
         }
 
         override fun redo() {
-            for (i in strokeEntries.indices.reversed()) {
-                val idx = strokeEntries[i].first
-                if (idx in 0 until strokes.size) {
-                    strokes.removeAt(idx)
-                }
-            }
-            for (i in textEntries.indices.reversed()) {
-                val idx = textEntries[i].first
-                if (idx in 0 until texts.size) {
-                    texts.removeAt(idx)
-                }
-            }
-            for (i in imageEntries.indices.reversed()) {
-                val idx = imageEntries[i].first
-                if (idx in 0 until images.size) {
-                    images.removeAt(idx)
-                }
-            }
+            strokes.removeAtIndices(strokeEntries)
+            texts.removeAtIndices(textEntries)
+            images.removeAtIndices(imageEntries)
         }
     }
 
@@ -248,13 +322,7 @@ class PageContent {
         val imageEntries: List<ImageStateEntry>
     ) : Action {
         override fun undo() {
-            for (i in 0 until strokePairs.size) {
-                val pair = strokePairs[i]
-                val idx = strokes.indexOf(pair.second)
-                if (idx >= 0) {
-                    strokes[idx] = pair.first
-                }
-            }
+            strokes.replaceIdentity(strokePairs, reverse = true)
             for (i in 0 until textEntries.size) {
                 val e = textEntries[i]
                 e.item.x = e.oldX
@@ -271,13 +339,7 @@ class PageContent {
         }
 
         override fun redo() {
-            for (i in 0 until strokePairs.size) {
-                val pair = strokePairs[i]
-                val idx = strokes.indexOf(pair.first)
-                if (idx >= 0) {
-                    strokes[idx] = pair.second
-                }
-            }
+            strokes.replaceIdentity(strokePairs, reverse = false)
             for (i in 0 until textEntries.size) {
                 val e = textEntries[i]
                 e.item.x = e.newX
@@ -305,13 +367,7 @@ class PageContent {
         val textEntries: List<TextColorEntry>
     ) : Action {
         override fun undo() {
-            for (i in 0 until strokePairs.size) {
-                val pair = strokePairs[i]
-                val idx = strokes.indexOf(pair.second)
-                if (idx >= 0) {
-                    strokes[idx] = pair.first
-                }
-            }
+            strokes.replaceIdentity(strokePairs, reverse = true)
             for (i in 0 until textEntries.size) {
                 val e = textEntries[i]
                 e.item.colorArgb = e.oldColor
@@ -319,13 +375,7 @@ class PageContent {
         }
 
         override fun redo() {
-            for (i in 0 until strokePairs.size) {
-                val pair = strokePairs[i]
-                val idx = strokes.indexOf(pair.first)
-                if (idx >= 0) {
-                    strokes[idx] = pair.second
-                }
-            }
+            strokes.replaceIdentity(strokePairs, reverse = false)
             for (i in 0 until textEntries.size) {
                 val e = textEntries[i]
                 e.item.colorArgb = e.newColor
@@ -344,13 +394,21 @@ class PageContent {
     }
 
     fun addStroke(s: StrokeItem) {
+        val index = strokeIndex?.takeIf {
+            !strokeIndexPositionsStale && strokeIndexRevision == revision && strokeIndexSize == strokes.size
+        }
         strokes.add(s)
         pushAction(AddStrokeAction(s))
+        if (index != null) {
+            index.add(s, strokes.size - 1)
+            strokeIndexRevision = revision
+            strokeIndexSize = strokes.size
+        }
     }
 
     fun removeStrokes(list: List<StrokeItem>) {
         if (list.isEmpty()) return
-        strokes.removeAll(list)
+        strokes.removeIdentity(list)
         strokeIndex?.remove(list)
         val group = activeEraseGroup
         if (group != null) {
@@ -403,33 +461,36 @@ class PageContent {
         texts: List<TextItem>,
         images: List<ImageItem> = emptyList()
     ) {
+        val strokeIndexOf = this.strokes.indexLookup(strokes.size)
         val strokeEntries = ArrayList<Pair<Int, StrokeItem>>()
         val seenStrokeIdx = HashSet<Int>()
         for (i in 0 until strokes.size) {
             val s = strokes[i]
-            val idx = this.strokes.indexOf(s)
+            val idx = strokeIndexOf(s)
             if (idx >= 0 && seenStrokeIdx.add(idx)) {
                 strokeEntries.add(Pair(idx, s))
             }
         }
         strokeEntries.sortBy { it.first }
 
+        val textIndexOf = this.texts.indexLookup(texts.size)
         val textEntries = ArrayList<Pair<Int, TextItem>>()
         val seenTextIdx = HashSet<Int>()
         for (i in 0 until texts.size) {
             val t = texts[i]
-            val idx = this.texts.indexOf(t)
+            val idx = textIndexOf(t)
             if (idx >= 0 && seenTextIdx.add(idx)) {
                 textEntries.add(Pair(idx, t))
             }
         }
         textEntries.sortBy { it.first }
 
+        val imageIndexOf = this.images.indexLookup(images.size)
         val imageEntries = ArrayList<Pair<Int, ImageItem>>()
         val seenImageIdx = HashSet<Int>()
         for (i in 0 until images.size) {
             val img = images[i]
-            val idx = this.images.indexOf(img)
+            val idx = imageIndexOf(img)
             if (idx >= 0 && seenImageIdx.add(idx)) {
                 imageEntries.add(Pair(idx, img))
             }
@@ -454,10 +515,11 @@ class PageContent {
     ) {
         val strokePairs = ArrayList<Pair<StrokeItem, StrokeItem>>()
         val strokeCount = minOf(oldStrokes.size, newStrokes.size)
+        val strokeIndexOf = this.strokes.indexLookup(strokeCount)
         for (i in 0 until strokeCount) {
             val oldS = oldStrokes[i]
             val newS = newStrokes[i]
-            if (oldS !== newS && this.strokes.indexOf(oldS) >= 0) {
+            if (oldS !== newS && strokeIndexOf(oldS) >= 0) {
                 strokePairs.add(Pair(oldS, newS))
             }
         }
@@ -518,20 +580,22 @@ class PageContent {
     ) {
         val strokePairs = ArrayList<Pair<StrokeItem, StrokeItem>>()
         val strokeCount = minOf(oldStrokes.size, newStrokes.size)
+        val strokeIndexOf = this.strokes.indexLookup(strokeCount)
         for (i in 0 until strokeCount) {
             val oldS = oldStrokes[i]
             val newS = newStrokes[i]
-            if (oldS !== newS && this.strokes.indexOf(oldS) >= 0) {
+            if (oldS !== newS && strokeIndexOf(oldS) >= 0) {
                 strokePairs.add(Pair(oldS, newS))
             }
         }
 
         val textEntries = ArrayList<TextColorEntry>()
         val textCount = minOf(texts.size, newTextColors.size)
+        val textIndexOf = this.texts.indexLookup(textCount)
         for (i in 0 until textCount) {
             val t = texts[i]
             val newColor = newTextColors[i]
-            if (this.texts.indexOf(t) >= 0 && t.colorArgb != newColor) {
+            if (textIndexOf(t) >= 0 && t.colorArgb != newColor) {
                 textEntries.add(TextColorEntry(t, t.colorArgb, newColor))
             }
         }

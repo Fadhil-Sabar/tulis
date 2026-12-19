@@ -15,32 +15,35 @@ internal class StrokeSpatialIndex(private val strokes: List<StrokeItem>) {
 
     init {
         for (index in strokes.indices) {
-            val stroke = strokes[index]
-            positions[stroke] = index
-            if (!stroke.worldBounds(bounds)) continue
-            val left = cell(bounds.left)
-            val top = cell(bounds.top)
-            val right = cell(bounds.right)
-            val bottom = cell(bounds.bottom)
-            val spanX = right.toLong() - left + 1L
-            val spanY = bottom.toLong() - top + 1L
-            if (spanX <= 0L || spanY <= 0L || spanX > MAX_CELLS_PER_STROKE || spanY > MAX_CELLS_PER_STROKE || spanX * spanY > MAX_CELLS_PER_STROKE) {
-                overflow.add(stroke)
-                itemCells[stroke] = LongArray(0)
-                continue
-            }
-            val cellCount = spanX * spanY
-            val keys = LongArray(cellCount.toInt())
-            var keyIndex = 0
-            for (x in left..right) {
-                for (y in top..bottom) {
-                    val cellKey = key(x, y)
-                    keys[keyIndex++] = cellKey
-                    cells.getOrPut(cellKey) { ArrayList() }.add(stroke)
-                }
-            }
-            itemCells[stroke] = keys
+            add(strokes[index], index)
         }
+    }
+
+    fun add(stroke: StrokeItem, index: Int) {
+        positions[stroke] = index
+        if (!stroke.worldBounds(bounds)) return
+        val left = cell(bounds.left)
+        val top = cell(bounds.top)
+        val right = cell(bounds.right)
+        val bottom = cell(bounds.bottom)
+        val spanX = right.toLong() - left + 1L
+        val spanY = bottom.toLong() - top + 1L
+        if (spanX <= 0L || spanY <= 0L || spanX > MAX_CELLS_PER_STROKE || spanY > MAX_CELLS_PER_STROKE || spanX * spanY > MAX_CELLS_PER_STROKE) {
+            overflow.add(stroke)
+            itemCells[stroke] = LongArray(0)
+            return
+        }
+        val cellCount = spanX * spanY
+        val keys = LongArray(cellCount.toInt())
+        var keyIndex = 0
+        for (x in left..right) {
+            for (y in top..bottom) {
+                val cellKey = key(x, y)
+                keys[keyIndex++] = cellKey
+                cells.getOrPut(cellKey) { ArrayList() }.add(stroke)
+            }
+        }
+        itemCells[stroke] = keys
     }
 
     fun query(left: Float, top: Float, right: Float, bottom: Float): List<StrokeItem> {

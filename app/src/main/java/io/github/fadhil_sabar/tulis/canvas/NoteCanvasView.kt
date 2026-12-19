@@ -57,6 +57,8 @@ private const val TAP_KIND_TEXT = 0
 private const val TAP_KIND_STROKE = 1
 private const val TAP_KIND_IMAGE = 2
 
+private val snapshotRenderer: ThreadLocal<InkRenderer> = ThreadLocal.withInitial { InkBridge.createRenderer() }
+
 class NoteCanvasView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
@@ -259,6 +261,14 @@ class NoteCanvasView @JvmOverloads constructor(
     private val selStrokes = ArrayList<StrokeItem>()
     private val selTexts = ArrayList<TextItem>()
     private val selImages = ArrayList<ImageItem>()
+    private var prunedPage: PageContent? = null
+    private var prunedRevision = 0
+    private var prunedStrokeCount = 0
+    private var prunedTextCount = 0
+    private var prunedImageCount = 0
+    private var prunedSelStrokeCount = 0
+    private var prunedSelTextCount = 0
+    private var prunedSelImageCount = 0
     private val selScreenRect = RectF()
     private val tmpUnionRect = RectF()
     private val selDeleteCenter = FloatArray(2)
@@ -729,6 +739,7 @@ class NoteCanvasView @JvmOverloads constructor(
         val item = ImageItem(name, cx, cy, w, h, 0f)
         page.addImage(item)
         selPage = page
+        prunedPage = null
         selImages.add(item)
         if (attachedPage) {
             canvasLayer.invalidateContent(page)
@@ -747,6 +758,7 @@ class NoteCanvasView @JvmOverloads constructor(
 
     fun undo() {
         clearSelection()
+        prunedPage = null
         if (pending != null) {
             discardPendingShape()
             listener?.onHistoryChanged()
@@ -771,6 +783,7 @@ class NoteCanvasView @JvmOverloads constructor(
     fun redo() {
         commitPendingShape()
         clearSelection()
+        prunedPage = null
         val s = canvasLayer.stack
         if (s != null) {
             val p = s.redo() ?: return
@@ -891,7 +904,7 @@ class NoteCanvasView @JvmOverloads constructor(
         pageW: Float = canvasLayer.pageW,
         pageH: Float = canvasLayer.pageH
     ): Bitmap {
-        return renderPageThumbnail(page, sizePx, imageProvider, InkBridge.createRenderer(), pageW, pageH)
+        return renderPageThumbnail(page, sizePx, imageProvider, snapshotRenderer.get()!!, pageW, pageH)
     }
 
     private fun renderPageThumbnail(
@@ -986,7 +999,7 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     fun renderInfiniteThumbnailSnapshot(page: PageContent, sizePx: Int, imageProvider: ImageProvider? = null): Bitmap {
-        return renderInfiniteThumbnail(page, sizePx, imageProvider, InkBridge.createRenderer())
+        return renderInfiniteThumbnail(page, sizePx, imageProvider, snapshotRenderer.get()!!)
     }
 
     private fun renderInfiniteThumbnail(
@@ -2489,6 +2502,7 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     private fun applyTapCandidate(page: PageContent, slot: Int) {
+        prunedPage = null
         selStrokes.clear()
         selTexts.clear()
         selImages.clear()
@@ -2559,6 +2573,7 @@ class NoteCanvasView @JvmOverloads constructor(
         }
 
         selPage = null
+        prunedPage = null
         selStrokes.clear()
         selTexts.clear()
         selImages.clear()
@@ -2673,9 +2688,10 @@ class NoteCanvasView @JvmOverloads constructor(
         origImageStates.clear()
 
         val boxes = ArrayList<FloatArray>(selStrokes.size + selTexts.size + selImages.size)
+        val strokeIndexMap = if (selStrokes.size > 4) identityIndexMap(page.strokes) else null
         for (i in 0 until selStrokes.size) {
             val stroke = selStrokes[i]
-            val idx = page.strokes.indexOf(stroke)
+            val idx = if (strokeIndexMap != null) (strokeIndexMap[stroke] ?: -1) else page.strokes.indexOf(stroke)
             if (idx >= 0) {
                 origStrokes.add(Pair(idx, stroke))
                 if (stroke.worldBounds(tmpRectF)) {
@@ -3083,9 +3099,11 @@ class NoteCanvasView @JvmOverloads constructor(
             savedImages, savedImageStates, newImageStates
         )
 
+        prunedPage = null
         selStrokes.clear()
+        val inPage = if (newStrokeList.size > 4) strokeIdentitySet(page.strokes) else null
         for (i in 0 until newStrokeList.size) {
-            if (page.strokes.contains(newStrokeList[i])) {
+            if (inPage?.contains(newStrokeList[i]) ?: page.strokes.contains(newStrokeList[i])) {
                 selStrokes.add(newStrokeList[i])
             }
         }
@@ -3130,6 +3148,7 @@ class NoteCanvasView @JvmOverloads constructor(
         for (i in 0 until origImages.size) {
             origImages[i].setState(origImageStates[i])
         }
+        prunedPage = null
         if (moveStarted) {
             selStrokes.clear()
             for (i in 0 until origStrokes.size) {
@@ -3155,15 +3174,52 @@ class NoteCanvasView @JvmOverloads constructor(
         rotateSnapKind = 0
     }
 
+    private fun strokeIdentitySet(strokes: List<StrokeItem>): MutableSet<StrokeItem> {
+        val set = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<StrokeItem, Boolean>())
+        set.addAll(strokes)
+        return set
+    }
+
+    private fun identityIndexMap(strokes: List<StrokeItem>): java.util.IdentityHashMap<StrokeItem, Int> {
+        val map = java.util.IdentityHashMap<StrokeItem, Int>()
+        for (i in strokes.indices) map.putIfAbsent(strokes[i], i)
+        return map
+    }
+
     private fun pruneSelection(page: PageContent): Boolean {
-        for (i in selStrokes.indices.reversed()) {
-            if (!page.strokes.contains(selStrokes[i])) selStrokes.removeAt(i)
-        }
-        for (i in selTexts.indices.reversed()) {
-            if (!page.texts.contains(selTexts[i])) selTexts.removeAt(i)
-        }
-        for (i in selImages.indices.reversed()) {
-            if (!page.images.contains(selImages[i])) selImages.removeAt(i)
+        val unchanged = prunedPage === page &&
+            prunedRevision == page.revision &&
+            prunedStrokeCount == page.strokes.size &&
+            prunedTextCount == page.texts.size &&
+            prunedImageCount == page.images.size &&
+            prunedSelStrokeCount == selStrokes.size &&
+            prunedSelTextCount == selTexts.size &&
+            prunedSelImageCount == selImages.size
+        if (!unchanged) {
+            if (selStrokes.size > 4) {
+                val present = strokeIdentitySet(page.strokes)
+                for (i in selStrokes.indices.reversed()) {
+                    if (!present.contains(selStrokes[i])) selStrokes.removeAt(i)
+                }
+            } else {
+                for (i in selStrokes.indices.reversed()) {
+                    if (!page.strokes.contains(selStrokes[i])) selStrokes.removeAt(i)
+                }
+            }
+            for (i in selTexts.indices.reversed()) {
+                if (!page.texts.contains(selTexts[i])) selTexts.removeAt(i)
+            }
+            for (i in selImages.indices.reversed()) {
+                if (!page.images.contains(selImages[i])) selImages.removeAt(i)
+            }
+            prunedPage = page
+            prunedRevision = page.revision
+            prunedStrokeCount = page.strokes.size
+            prunedTextCount = page.texts.size
+            prunedImageCount = page.images.size
+            prunedSelStrokeCount = selStrokes.size
+            prunedSelTextCount = selTexts.size
+            prunedSelImageCount = selImages.size
         }
         return selStrokes.isNotEmpty() || selTexts.isNotEmpty() || selImages.isNotEmpty()
     }
@@ -3219,6 +3275,7 @@ class NoteCanvasView @JvmOverloads constructor(
             newImages.add(copy)
         }
         page.addItems(newStrokes, newTexts, newImages)
+        prunedPage = null
         selStrokes.clear()
         selStrokes.addAll(newStrokes)
         selTexts.clear()
@@ -3236,6 +3293,7 @@ class NoteCanvasView @JvmOverloads constructor(
         revertSelectionPreview()
         val hadSelection = selPage != null || selStrokes.isNotEmpty() || selTexts.isNotEmpty() || selImages.isNotEmpty() || lassoCount > 0 || lassoPage != null
         selPage = null
+        prunedPage = null
         selStrokes.clear()
         selTexts.clear()
         selImages.clear()
@@ -3258,6 +3316,7 @@ class NoteCanvasView @JvmOverloads constructor(
         selectTexts = texts
         selectImages = images
         if (selPage != null) {
+            prunedPage = null
             if (!strokes) selStrokes.clear()
             if (!texts) selTexts.clear()
             if (!images) selImages.clear()
@@ -3321,6 +3380,7 @@ class NoteCanvasView @JvmOverloads constructor(
         val revBefore = page.revision
         page.recolorItems(oldStrokes, newStrokes, selTexts, textColors)
 
+        prunedPage = null
         selStrokes.clear()
         selStrokes.addAll(newStrokes)
         if (page.revision != revBefore) {
