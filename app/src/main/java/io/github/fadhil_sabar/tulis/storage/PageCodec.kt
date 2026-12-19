@@ -1,6 +1,7 @@
 package io.github.fadhil_sabar.tulis.storage
 
 import android.graphics.Matrix
+import androidx.ink.brush.Brush
 import androidx.ink.brush.InputToolType
 import androidx.ink.strokes.MutableStrokeInputBatch
 import androidx.ink.strokes.Stroke
@@ -120,11 +121,14 @@ object PageCodec {
         RawPageCodec.write(out, RawPage(rawStrokes, rawTexts, rawImages))
     }
 
+    private data class BrushKey(val kind: Int, val colorArgb: Int, val sizeBits: Int)
+
     fun read(input: InputStream): PageContent {
         val rawPage = RawPageCodec.read(input)
         val page = PageContent()
         val brushValues = BrushKind.values()
         val matrixValues = FloatArray(9)
+        val brushes = HashMap<BrushKey, Brush>()
 
         for (rawStroke in rawPage.strokes) {
             if (rawStroke.brushOrdinal !in brushValues.indices) continue
@@ -171,7 +175,10 @@ object PageCodec {
                         )
                     }
                     val item = try {
-                        val brush = InkBridge.brushFor(kind, rawStroke.colorArgb, rawStroke.sizePx)
+                        val key = BrushKey(rawStroke.brushOrdinal, rawStroke.colorArgb, rawStroke.sizePx.toRawBits())
+                        val brush = brushes.getOrPut(key) {
+                            InkBridge.brushFor(kind, rawStroke.colorArgb, rawStroke.sizePx)
+                        }
                         val stroke = Stroke(brush, batch)
                         StrokeItem(stroke, kind, rawStroke.colorArgb, rawStroke.sizePx, matrix)
                     } catch (t: Throwable) {

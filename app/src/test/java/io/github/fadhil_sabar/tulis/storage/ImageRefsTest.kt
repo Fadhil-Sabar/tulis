@@ -91,6 +91,54 @@ class ImageRefsTest {
     }
 
     @Test
+    fun referencedNamesSkipsStrokesInV2AndKeepsV3Names() {
+        val dir = tmp.newFolder("nb_mixed")
+        val name = hashName('4', "png")
+        val strokes = List(40) { s ->
+            RawStroke(
+                brushOrdinal = 0,
+                colorArgb = 0xFF000000.toInt(),
+                sizePx = 2f,
+                matrix = FloatArray(6),
+                data = RawStrokeData.Points(
+                    toolType = 1,
+                    strokeUnitLengthCm = 0f,
+                    x = FloatArray(200) { it.toFloat() + s },
+                    y = FloatArray(200) { it.toFloat() },
+                    elapsedTimeMillis = LongArray(200) { it.toLong() },
+                    pressure = FloatArray(200) { 0.5f },
+                    tiltRadians = FloatArray(200),
+                    orientationRadians = FloatArray(200)
+                )
+            )
+        }
+        writePage(dir, 0, RawPage(strokes = strokes))
+        writePage(dir, 1, RawPage(images = listOf(RawImage(name, 1f, 2f, 10f, 10f, 0f))))
+        writePage(dir, 2, RawPage(strokes = strokes))
+
+        assertEquals(setOf(name), ImageRefs.referencedNames(dir, 3))
+    }
+
+    @Test
+    fun referencedNamesReturnsNullWhenPageShorterThanHeader() {
+        val dir = tmp.newFolder("nb_short")
+        File(dir, "page_0.bin").writeBytes(byteArrayOf(0, 0, 0))
+
+        assertNull(ImageRefs.referencedNames(dir, 1))
+    }
+
+    @Test
+    fun referencedNamesReturnsNullOnTruncatedV3Page() {
+        val dir = tmp.newFolder("nb_truncated")
+        val full = java.io.ByteArrayOutputStream().also {
+            RawPageCodec.write(it, RawPage(images = listOf(RawImage(hashName('5', "webp"), 1f, 2f, 10f, 10f, 0f))))
+        }.toByteArray()
+        File(dir, "page_0.bin").writeBytes(full.copyOf(full.size - 3))
+
+        assertNull(ImageRefs.referencedNames(dir, 1))
+    }
+
+    @Test
     fun imageFilesFiltersOnlyValidImageFiles() {
         val dir = tmp.newFolder("nb_files")
         val valid1 = File(dir, hashName('b', "png")).apply { writeBytes(byteArrayOf(1)) }

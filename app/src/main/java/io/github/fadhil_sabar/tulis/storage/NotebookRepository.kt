@@ -17,6 +17,7 @@ import io.github.fadhil_sabar.tulis.model.PageContent
 import io.github.fadhil_sabar.tulis.model.TextItem
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -36,6 +37,7 @@ data class TrashedNotebook(val meta: NotebookMeta, val deletedAt: Long)
 sealed interface PageLoadResult {
     data class Loaded(val page: PageContent) : PageLoadResult
     data class Failed(val cause: Throwable) : PageLoadResult
+    data object Skipped : PageLoadResult
 }
 
 class NotebookRepository(private val context: Context) {
@@ -78,6 +80,7 @@ class NotebookRepository(private val context: Context) {
     fun gcImagesAsync(id: String) {
         executor.execute {
             try {
+                if (ImageRefs.imageFiles(imageDir(id)).isEmpty()) return@execute
                 val meta = parseMeta(metaFile(id)) ?: return@execute
                 val dir = imageDir(id)
                 if (!dir.isDirectory) return@execute
@@ -96,7 +99,7 @@ class NotebookRepository(private val context: Context) {
         return File(File(notebooksDir, id), "page_$index.bin")
     }
 
-    private fun atomicWriteFile(targetFile: File, writer: (FileOutputStream) -> Unit): Unit = synchronized(PageMigration.lock) {
+    private fun atomicWriteFile(targetFile: File, durable: Boolean = true, writer: (FileOutputStream) -> Unit): Unit = synchronized(PageMigration.lock) {
         val parent = targetFile.parentFile ?: return
         if (!parent.exists()) {
             parent.mkdirs()
@@ -106,7 +109,7 @@ class NotebookRepository(private val context: Context) {
             FileOutputStream(tmpFile).use { fos ->
                 writer(fos)
                 fos.flush()
-                fos.fd.sync()
+                if (durable) fos.fd.sync()
             }
             try {
                 Files.move(tmpFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
@@ -464,10 +467,13 @@ class NotebookRepository(private val context: Context) {
         }
     }
 
-    fun loadPageResult(id: String, index: Int, cb: (PageLoadResult) -> Unit) {
+    fun loadPageResult(id: String, index: Int, stillWanted: (() -> Boolean)? = null, cb: (PageLoadResult) -> Unit) {
         executor.execute {
+            val wanted = try { stillWanted?.invoke() ?: true } catch (t: Throwable) { true }
             val file = pageFile(id, index)
-            val result: PageLoadResult = if (!file.exists()) {
+            val result: PageLoadResult = if (!wanted) {
+                PageLoadResult.Skipped
+            } else if (!file.exists()) {
                 PageLoadResult.Loaded(PageContent())
             } else {
                 try {
@@ -523,7 +529,14 @@ class NotebookRepository(private val context: Context) {
             mainHandler.post { cb(false) }
             return
         }
+        queuePageWrite(id, index, snapshot, cb)
+    }
 
+    fun savePageSnapshotAsync(id: String, index: Int, snapshot: PageContent, cb: (Boolean) -> Unit) {
+        queuePageWrite(id, index, snapshot, cb)
+    }
+
+    private fun queuePageWrite(id: String, index: Int, snapshot: PageContent, cb: (Boolean) -> Unit) {
         executor.execute {
             val ok = try {
                 val target = pageFile(id, index)
@@ -791,15 +804,40 @@ class NotebookRepository(private val context: Context) {
     fun savePageThumbAsync(id: String, index: Int, bitmap: Bitmap) {
         executor.execute {
             try {
-                val target = pageThumbFile(id, index)
-                atomicWriteFile(target) { fos ->
-                    val format = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                        Bitmap.CompressFormat.WEBP_LOSSY
-                    } else {
-                        @Suppress("DEPRECATION")
-                        Bitmap.CompressFormat.WEBP
-                    }
-                    bitmap.compress(format, 80, fos)
+                val bytes = encodeThumb(bitmap) ?: return@execute
+                atomicWriteFile(pageThumbFile(id, index), durable = false) { fos ->
+                    fos.write(bytes)
+                }
+            } catch (t: Throwable) {
+            }
+        }
+    }
+
+    fun hasPageThumb(id: String, index: Int): Boolean {
+        val file = if (index == 0) thumbFile(id) else File(File(notebooksDir, id), "thumb_$index.webp")
+        return file.length() > 0L
+    }
+
+    fun encodeThumb(bitmap: Bitmap): ByteArray? {
+        return try {
+            val format = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                @Suppress("DEPRECATION")
+                Bitmap.CompressFormat.WEBP
+            }
+            val out = ByteArrayOutputStream()
+            if (bitmap.compress(format, 80, out)) out.toByteArray() else null
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun savePageThumbBytesAsync(id: String, index: Int, bytes: ByteArray) {
+        executor.execute {
+            try {
+                atomicWriteFile(pageThumbFile(id, index), durable = false) { fos ->
+                    fos.write(bytes)
                 }
             } catch (t: Throwable) {
             }
@@ -813,15 +851,9 @@ class NotebookRepository(private val context: Context) {
     fun saveThumbAsync(id: String, bitmap: Bitmap) {
         executor.execute {
             try {
-                val target = thumbFile(id)
-                atomicWriteFile(target) { fos ->
-                    val format = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                        Bitmap.CompressFormat.WEBP_LOSSY
-                    } else {
-                        @Suppress("DEPRECATION")
-                        Bitmap.CompressFormat.WEBP
-                    }
-                    bitmap.compress(format, 80, fos)
+                val bytes = encodeThumb(bitmap) ?: return@execute
+                atomicWriteFile(thumbFile(id), durable = false) { fos ->
+                    fos.write(bytes)
                 }
             } catch (t: Throwable) {
             }

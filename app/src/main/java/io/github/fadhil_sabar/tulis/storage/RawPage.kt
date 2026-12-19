@@ -1,7 +1,6 @@
 package io.github.fadhil_sabar.tulis.storage
 
-import java.io.DataInputStream
-import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -153,59 +152,61 @@ object RawPageCodec {
     val IMAGE_NAME = Regex("^img_[0-9a-f]{40}\\.(webp|png|jpg)$")
 
     fun write(out: OutputStream, page: RawPage) {
-        val dos = DataOutputStream(out)
+        val w = BulkWriter(out)
         val images = page.images
         val version = if (images.isEmpty()) VERSION_2 else VERSION_3
-        dos.writeInt(MAGIC)
-        dos.writeByte(version.toInt())
+        w.writeInt(MAGIC)
+        w.writeByte(version.toInt())
 
         val strokes = page.strokes
-        dos.writeInt(strokes.size)
+        w.writeInt(strokes.size)
         for (stroke in strokes) {
             val points = stroke.data as? RawStrokeData.Points
                 ?: throw IllegalArgumentException("Cannot write v1 stroke data in v2 format")
-            dos.writeByte(stroke.brushOrdinal)
-            dos.writeInt(stroke.colorArgb)
-            dos.writeFloat(stroke.sizePx)
+            w.writeByte(stroke.brushOrdinal)
+            w.writeInt(stroke.colorArgb)
+            w.writeFloat(stroke.sizePx)
             val matrix = stroke.matrix
             for (m in 0 until 6) {
-                dos.writeFloat(matrix[m])
+                w.writeFloat(matrix[m])
             }
-            dos.writeByte(points.toolType)
-            dos.writeFloat(points.strokeUnitLengthCm)
+            w.writeByte(points.toolType)
+            w.writeFloat(points.strokeUnitLengthCm)
             val ptCount = points.count
             if (ptCount < 0 || ptCount > MAX_POINTS_PER_STROKE) {
                 throw IOException("Invalid point count: $ptCount")
             }
-            dos.writeInt(ptCount)
+            w.writeInt(ptCount)
             for (p in 0 until ptCount) {
-                dos.writeFloat(points.x[p])
-                dos.writeFloat(points.y[p])
-                dos.writeLong(points.elapsedTimeMillis[p])
-                dos.writeFloat(points.pressure[p])
-                dos.writeFloat(points.tiltRadians[p])
-                dos.writeFloat(points.orientationRadians[p])
+                w.writePoint(
+                    points.x[p],
+                    points.y[p],
+                    points.elapsedTimeMillis[p],
+                    points.pressure[p],
+                    points.tiltRadians[p],
+                    points.orientationRadians[p]
+                )
             }
         }
 
         val texts = page.texts
-        dos.writeInt(texts.size)
+        w.writeInt(texts.size)
         for (item in texts) {
-            dos.writeFloat(item.x)
-            dos.writeFloat(item.y)
-            dos.writeFloat(item.sizeWorld)
-            dos.writeInt(item.colorArgb)
-            dos.writeFloat(item.widthWorld)
+            w.writeFloat(item.x)
+            w.writeFloat(item.y)
+            w.writeFloat(item.sizeWorld)
+            w.writeInt(item.colorArgb)
+            w.writeFloat(item.widthWorld)
             val utf8 = item.text.toByteArray(StandardCharsets.UTF_8)
-            dos.writeInt(utf8.size)
-            dos.write(utf8)
+            w.writeInt(utf8.size)
+            w.writeBytes(utf8)
         }
 
         if (images.isNotEmpty()) {
             if (images.size > MAX_IMAGES) {
                 throw IOException("Invalid image count: ${images.size}")
             }
-            dos.writeInt(images.size)
+            w.writeInt(images.size)
             for (img in images) {
                 if (!img.cx.isFinite() || !img.cy.isFinite() || !img.rotationDeg.isFinite()) {
                     throw IOException("Invalid image coordinates")
@@ -220,88 +221,72 @@ object RawPageCodec {
                 if (nameBytes.isEmpty() || nameBytes.size > 64) {
                     throw IOException("Invalid image name length: ${nameBytes.size}")
                 }
-                dos.writeFloat(img.cx)
-                dos.writeFloat(img.cy)
-                dos.writeFloat(img.w)
-                dos.writeFloat(img.h)
-                dos.writeFloat(img.rotationDeg)
-                dos.writeInt(nameBytes.size)
-                dos.write(nameBytes)
+                w.writeFloat(img.cx)
+                w.writeFloat(img.cy)
+                w.writeFloat(img.w)
+                w.writeFloat(img.h)
+                w.writeFloat(img.rotationDeg)
+                w.writeInt(nameBytes.size)
+                w.writeBytes(nameBytes)
             }
         }
-        dos.flush()
+        w.flush()
     }
 
     fun read(input: InputStream): RawPage {
-        val dis = DataInputStream(input)
-        val magic = dis.readInt()
+        val r = BulkReader(input)
+        val magic = r.readInt()
         if (magic != MAGIC) {
             throw IOException("Invalid magic header: $magic")
         }
-        val version = dis.readByte()
+        val version = r.readByte()
         if (version != VERSION_1 && version != VERSION_2 && version != VERSION_3) {
             throw IOException("Unsupported version: $version")
         }
 
-        val strokeCount = dis.readInt()
+        val strokeCount = r.readInt()
         if (strokeCount < 0 || strokeCount > MAX_STROKES) {
             throw IOException("Invalid stroke count: $strokeCount")
         }
 
-        val strokes = ArrayList<RawStroke>(strokeCount)
+        val strokes = ArrayList<RawStroke>(minOf(strokeCount, LIST_PREALLOC))
         if (version == VERSION_1) {
             for (i in 0 until strokeCount) {
-                val kindOrdinal = dis.readByte().toInt()
-                val colorArgb = dis.readInt()
-                val sizePx = dis.readFloat()
+                val kindOrdinal = r.readByte().toInt()
+                val colorArgb = r.readInt()
+                val sizePx = r.readFloat()
                 val matrix = FloatArray(6)
                 for (m in 0 until 6) {
-                    matrix[m] = dis.readFloat()
+                    matrix[m] = r.readFloat()
                 }
-                val inputLen = dis.readInt()
+                val inputLen = r.readInt()
                 if (inputLen < 0 || inputLen > MAX_INPUT_LEN) {
                     throw IOException("Invalid inputLen: $inputLen")
                 }
-                val inputs = ByteArray(inputLen)
-                dis.readFully(inputs)
                 strokes.add(
                     RawStroke(
                         brushOrdinal = kindOrdinal,
                         colorArgb = colorArgb,
                         sizePx = sizePx,
                         matrix = matrix,
-                        data = RawStrokeData.V1Encoded(inputs)
+                        data = RawStrokeData.V1Encoded(r.readBytes(inputLen))
                     )
                 )
             }
         } else {
             for (i in 0 until strokeCount) {
-                val kindOrdinal = dis.readByte().toInt()
-                val colorArgb = dis.readInt()
-                val sizePx = dis.readFloat()
+                val kindOrdinal = r.readByte().toInt()
+                val colorArgb = r.readInt()
+                val sizePx = r.readFloat()
                 val matrix = FloatArray(6)
                 for (m in 0 until 6) {
-                    matrix[m] = dis.readFloat()
+                    matrix[m] = r.readFloat()
                 }
-                val toolType = dis.readByte().toInt()
-                val strokeUnitLengthCm = dis.readFloat()
-                val pointCount = dis.readInt()
+                val toolType = r.readByte().toInt()
+                val strokeUnitLengthCm = r.readFloat()
+                val pointCount = r.readInt()
                 if (pointCount < 0 || pointCount > MAX_POINTS_PER_STROKE) {
                     throw IOException("Invalid point count: $pointCount")
-                }
-                val xs = FloatArray(pointCount)
-                val ys = FloatArray(pointCount)
-                val times = LongArray(pointCount)
-                val pressures = FloatArray(pointCount)
-                val tilts = FloatArray(pointCount)
-                val orientations = FloatArray(pointCount)
-                for (p in 0 until pointCount) {
-                    xs[p] = dis.readFloat()
-                    ys[p] = dis.readFloat()
-                    times[p] = dis.readLong()
-                    pressures[p] = dis.readFloat()
-                    tilts[p] = dis.readFloat()
-                    orientations[p] = dis.readFloat()
                 }
                 strokes.add(
                     RawStroke(
@@ -309,67 +294,54 @@ object RawPageCodec {
                         colorArgb = colorArgb,
                         sizePx = sizePx,
                         matrix = matrix,
-                        data = RawStrokeData.Points(
-                            toolType = toolType,
-                            strokeUnitLengthCm = strokeUnitLengthCm,
-                            x = xs,
-                            y = ys,
-                            elapsedTimeMillis = times,
-                            pressure = pressures,
-                            tiltRadians = tilts,
-                            orientationRadians = orientations
-                        )
+                        data = readPoints(r, toolType, strokeUnitLengthCm, pointCount)
                     )
                 )
             }
         }
 
-        val textCount = dis.readInt()
+        val textCount = r.readInt()
         if (textCount < 0 || textCount > MAX_TEXTS) {
             throw IOException("Invalid text count: $textCount")
         }
-        val texts = ArrayList<RawText>(textCount)
+        val texts = ArrayList<RawText>(minOf(textCount, LIST_PREALLOC))
         for (i in 0 until textCount) {
-            val x = dis.readFloat()
-            val y = dis.readFloat()
-            val sizeWorld = dis.readFloat()
-            val colorArgb = dis.readInt()
-            val widthWorld = dis.readFloat()
-            val utf8Len = dis.readInt()
+            val x = r.readFloat()
+            val y = r.readFloat()
+            val sizeWorld = r.readFloat()
+            val colorArgb = r.readInt()
+            val widthWorld = r.readFloat()
+            val utf8Len = r.readInt()
             if (utf8Len < 0 || utf8Len > MAX_TEXT_LEN) {
                 throw IOException("Invalid text length: $utf8Len")
             }
-            val bytes = ByteArray(utf8Len)
-            dis.readFully(bytes)
-            val text = String(bytes, StandardCharsets.UTF_8)
+            val text = String(r.readBytes(utf8Len), StandardCharsets.UTF_8)
             texts.add(RawText(x, y, sizeWorld, colorArgb, widthWorld, text))
         }
 
         val images = if (version == VERSION_3) {
-            val imageCount = dis.readInt()
+            val imageCount = r.readInt()
             if (imageCount < 0 || imageCount > MAX_IMAGES) {
                 throw IOException("Invalid image count: $imageCount")
             }
-            val list = ArrayList<RawImage>(imageCount)
+            val list = ArrayList<RawImage>(minOf(imageCount, LIST_PREALLOC))
             for (i in 0 until imageCount) {
-                val cx = dis.readFloat()
-                val cy = dis.readFloat()
-                val w = dis.readFloat()
-                val h = dis.readFloat()
-                val rotationDeg = dis.readFloat()
+                val cx = r.readFloat()
+                val cy = r.readFloat()
+                val w = r.readFloat()
+                val h = r.readFloat()
+                val rotationDeg = r.readFloat()
                 if (!cx.isFinite() || !cy.isFinite() || !rotationDeg.isFinite()) {
                     throw IOException("Invalid image coordinates")
                 }
                 if (!w.isFinite() || w <= 0f || !h.isFinite() || h <= 0f) {
                     throw IOException("Invalid image dimensions")
                 }
-                val nameLen = dis.readInt()
+                val nameLen = r.readInt()
                 if (nameLen < 1 || nameLen > 64) {
                     throw IOException("Invalid image name length: $nameLen")
                 }
-                val nameBytes = ByteArray(nameLen)
-                dis.readFully(nameBytes)
-                val name = String(nameBytes, StandardCharsets.US_ASCII)
+                val name = String(r.readBytes(nameLen), StandardCharsets.US_ASCII)
                 if (!IMAGE_NAME.matches(name)) {
                     throw IOException("Invalid image name: $name")
                 }
@@ -381,5 +353,282 @@ object RawPageCodec {
         }
 
         return RawPage(strokes, texts, images)
+    }
+
+    fun readImageNames(input: InputStream): List<String> {
+        val r = BulkReader(input)
+        val magic = r.readInt()
+        if (magic != MAGIC) {
+            throw IOException("Invalid magic header: $magic")
+        }
+        val version = r.readByte()
+        if (version != VERSION_1 && version != VERSION_2 && version != VERSION_3) {
+            throw IOException("Unsupported version: $version")
+        }
+        if (version != VERSION_3) {
+            return emptyList()
+        }
+
+        val strokeCount = r.readInt()
+        if (strokeCount < 0 || strokeCount > MAX_STROKES) {
+            throw IOException("Invalid stroke count: $strokeCount")
+        }
+        for (i in 0 until strokeCount) {
+            r.readByte()
+            r.readInt()
+            r.readFloat()
+            for (m in 0 until 6) {
+                r.readFloat()
+            }
+            r.readByte()
+            r.readFloat()
+            val pointCount = r.readInt()
+            if (pointCount < 0 || pointCount > MAX_POINTS_PER_STROKE) {
+                throw IOException("Invalid point count: $pointCount")
+            }
+            r.skip(pointCount.toLong() * POINT_BYTES)
+        }
+
+        val textCount = r.readInt()
+        if (textCount < 0 || textCount > MAX_TEXTS) {
+            throw IOException("Invalid text count: $textCount")
+        }
+        for (i in 0 until textCount) {
+            r.readFloat()
+            r.readFloat()
+            r.readFloat()
+            r.readInt()
+            r.readFloat()
+            val utf8Len = r.readInt()
+            if (utf8Len < 0 || utf8Len > MAX_TEXT_LEN) {
+                throw IOException("Invalid text length: $utf8Len")
+            }
+            r.skip(utf8Len.toLong())
+        }
+
+        val imageCount = r.readInt()
+        if (imageCount < 0 || imageCount > MAX_IMAGES) {
+            throw IOException("Invalid image count: $imageCount")
+        }
+        val names = ArrayList<String>(minOf(imageCount, LIST_PREALLOC))
+        for (i in 0 until imageCount) {
+            val cx = r.readFloat()
+            val cy = r.readFloat()
+            val w = r.readFloat()
+            val h = r.readFloat()
+            val rotationDeg = r.readFloat()
+            if (!cx.isFinite() || !cy.isFinite() || !rotationDeg.isFinite()) {
+                throw IOException("Invalid image coordinates")
+            }
+            if (!w.isFinite() || w <= 0f || !h.isFinite() || h <= 0f) {
+                throw IOException("Invalid image dimensions")
+            }
+            val nameLen = r.readInt()
+            if (nameLen < 1 || nameLen > 64) {
+                throw IOException("Invalid image name length: $nameLen")
+            }
+            val name = String(r.readBytes(nameLen), StandardCharsets.US_ASCII)
+            if (!IMAGE_NAME.matches(name)) {
+                throw IOException("Invalid image name: $name")
+            }
+            names.add(name)
+        }
+        return names
+    }
+}
+
+private const val BUFFER_SIZE = 64 * 1024
+private const val POINT_BYTES = 28
+private const val POINT_PREALLOC = 65536
+private const val LIST_PREALLOC = 4096
+
+private fun putInt(b: ByteArray, i: Int, v: Int) {
+    b[i] = (v ushr 24).toByte()
+    b[i + 1] = (v ushr 16).toByte()
+    b[i + 2] = (v ushr 8).toByte()
+    b[i + 3] = v.toByte()
+}
+
+private fun putLong(b: ByteArray, i: Int, v: Long) {
+    putInt(b, i, (v ushr 32).toInt())
+    putInt(b, i + 4, v.toInt())
+}
+
+private fun getInt(b: ByteArray, i: Int): Int =
+    ((b[i].toInt() and 0xFF) shl 24) or
+        ((b[i + 1].toInt() and 0xFF) shl 16) or
+        ((b[i + 2].toInt() and 0xFF) shl 8) or
+        (b[i + 3].toInt() and 0xFF)
+
+private fun getLong(b: ByteArray, i: Int): Long =
+    (getInt(b, i).toLong() shl 32) or (getInt(b, i + 4).toLong() and 0xFFFFFFFFL)
+
+private fun readPoints(r: BulkReader, toolType: Int, strokeUnitLengthCm: Float, count: Int): RawStrokeData.Points {
+    var cap = minOf(count, POINT_PREALLOC)
+    var xs = FloatArray(cap)
+    var ys = FloatArray(cap)
+    var times = LongArray(cap)
+    var pressures = FloatArray(cap)
+    var tilts = FloatArray(cap)
+    var orientations = FloatArray(cap)
+    for (p in 0 until count) {
+        if (p == cap) {
+            cap = minOf(count, cap * 2)
+            xs = xs.copyOf(cap)
+            ys = ys.copyOf(cap)
+            times = times.copyOf(cap)
+            pressures = pressures.copyOf(cap)
+            tilts = tilts.copyOf(cap)
+            orientations = orientations.copyOf(cap)
+        }
+        r.ensure(POINT_BYTES)
+        val b = r.buf
+        val i = r.pos
+        xs[p] = java.lang.Float.intBitsToFloat(getInt(b, i))
+        ys[p] = java.lang.Float.intBitsToFloat(getInt(b, i + 4))
+        times[p] = getLong(b, i + 8)
+        pressures[p] = java.lang.Float.intBitsToFloat(getInt(b, i + 16))
+        tilts[p] = java.lang.Float.intBitsToFloat(getInt(b, i + 20))
+        orientations[p] = java.lang.Float.intBitsToFloat(getInt(b, i + 24))
+        r.pos = i + POINT_BYTES
+    }
+    return RawStrokeData.Points(
+        toolType = toolType,
+        strokeUnitLengthCm = strokeUnitLengthCm,
+        x = xs,
+        y = ys,
+        elapsedTimeMillis = times,
+        pressure = pressures,
+        tiltRadians = tilts,
+        orientationRadians = orientations
+    )
+}
+
+private class BulkWriter(private val out: OutputStream) {
+    private val buf = ByteArray(BUFFER_SIZE)
+    private var pos = 0
+
+    private fun reserve(n: Int) {
+        if (buf.size - pos < n) drain()
+    }
+
+    private fun drain() {
+        if (pos > 0) {
+            out.write(buf, 0, pos)
+            pos = 0
+        }
+    }
+
+    fun writeByte(v: Int) {
+        reserve(1)
+        buf[pos++] = v.toByte()
+    }
+
+    fun writeInt(v: Int) {
+        reserve(4)
+        putInt(buf, pos, v)
+        pos += 4
+    }
+
+    fun writeFloat(v: Float) {
+        writeInt(java.lang.Float.floatToIntBits(v))
+    }
+
+    fun writePoint(x: Float, y: Float, t: Long, pressure: Float, tilt: Float, orientation: Float) {
+        reserve(POINT_BYTES)
+        val i = pos
+        putInt(buf, i, java.lang.Float.floatToIntBits(x))
+        putInt(buf, i + 4, java.lang.Float.floatToIntBits(y))
+        putLong(buf, i + 8, t)
+        putInt(buf, i + 16, java.lang.Float.floatToIntBits(pressure))
+        putInt(buf, i + 20, java.lang.Float.floatToIntBits(tilt))
+        putInt(buf, i + 24, java.lang.Float.floatToIntBits(orientation))
+        pos = i + POINT_BYTES
+    }
+
+    fun writeBytes(b: ByteArray) {
+        if (b.size > BUFFER_SIZE) {
+            drain()
+            out.write(b)
+        } else {
+            reserve(b.size)
+            System.arraycopy(b, 0, buf, pos, b.size)
+            pos += b.size
+        }
+    }
+
+    fun flush() {
+        drain()
+        out.flush()
+    }
+}
+
+private class BulkReader(private val input: InputStream) {
+    val buf = ByteArray(BUFFER_SIZE)
+    var pos = 0
+    private var limit = 0
+
+    fun ensure(n: Int) {
+        if (limit - pos >= n) return
+        if (pos > 0) {
+            System.arraycopy(buf, pos, buf, 0, limit - pos)
+            limit -= pos
+            pos = 0
+        }
+        while (limit < n) {
+            val got = input.read(buf, limit, buf.size - limit)
+            if (got < 0) throw EOFException()
+            limit += got
+        }
+    }
+
+    fun readByte(): Byte {
+        ensure(1)
+        return buf[pos++]
+    }
+
+    fun readInt(): Int {
+        ensure(4)
+        val v = getInt(buf, pos)
+        pos += 4
+        return v
+    }
+
+    fun readFloat(): Float = java.lang.Float.intBitsToFloat(readInt())
+
+    fun readBytes(n: Int): ByteArray {
+        val out = ByteArray(n)
+        if (n <= BUFFER_SIZE) {
+            ensure(n)
+            System.arraycopy(buf, pos, out, 0, n)
+            pos += n
+            return out
+        }
+        val fromBuf = minOf(limit - pos, n)
+        System.arraycopy(buf, pos, out, 0, fromBuf)
+        pos += fromBuf
+        var off = fromBuf
+        while (off < n) {
+            val got = input.read(out, off, n - off)
+            if (got < 0) throw EOFException()
+            off += got
+        }
+        return out
+    }
+
+    fun skip(total: Long) {
+        var remaining = total
+        val fromBuf = minOf(remaining, (limit - pos).toLong()).toInt()
+        pos += fromBuf
+        remaining -= fromBuf
+        while (remaining > 0) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0) {
+                remaining -= skipped
+            } else {
+                if (input.read() < 0) throw EOFException()
+                remaining--
+            }
+        }
     }
 }

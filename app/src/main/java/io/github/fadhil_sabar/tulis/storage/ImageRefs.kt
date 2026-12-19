@@ -1,6 +1,5 @@
 package io.github.fadhil_sabar.tulis.storage
 
-import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
@@ -34,14 +33,12 @@ object ImageRefs {
         for (i in 0 until pageCount) {
             val file = File(dir, "page_$i.bin")
             if (!file.exists()) continue
-            val page = try {
-                BufferedInputStream(FileInputStream(file)).use { RawPageCodec.read(it) }
+            val pageNames = try {
+                FileInputStream(file).use { RawPageCodec.readImageNames(it) }
             } catch (_: Exception) {
                 return null
             }
-            for (img in page.images) {
-                names.add(img.name)
-            }
+            names.addAll(pageNames)
         }
         return names
     }
