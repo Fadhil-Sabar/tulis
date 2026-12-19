@@ -5,17 +5,11 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.RenderNode
-import android.os.Build
 import android.os.Trace
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.view.View
-import io.github.fadhil_sabar.tulis.ink.InkBridge
-import io.github.fadhil_sabar.tulis.ink.forEachInDrawOrder
-import io.github.fadhil_sabar.tulis.model.BrushKind
-import io.github.fadhil_sabar.tulis.ink.InkRenderer
 import io.github.fadhil_sabar.tulis.model.ImageDraw
 import io.github.fadhil_sabar.tulis.model.ImageItem
 import io.github.fadhil_sabar.tulis.model.ImageProvider
@@ -34,7 +28,6 @@ class CanvasLayer(context: Context) : View(context) {
     var mode: NoteMode = NoteMode.INFINITE
         set(value) {
             field = value
-            contentDirty = true
             invalidate()
         }
 
@@ -67,11 +60,13 @@ class CanvasLayer(context: Context) : View(context) {
     var page: PageContent? = null
         set(value) {
             if (field !== value) {
+                val old = field
                 field = value
                 if (value == null) {
                     trimCache()
+                } else if (stack == null && old != null) {
+                    pageRenderCache.discard(old)
                 }
-                contentDirty = true
                 invalidate()
             }
         }
@@ -96,8 +91,6 @@ class CanvasLayer(context: Context) : View(context) {
     }
 
     private val density: Float = context.resources.displayMetrics.density
-
-    private val strokeRenderer: InkRenderer = InkBridge.createRenderer()
 
     private val bgPaint = Paint().apply {
         style = Paint.Style.FILL
@@ -168,28 +161,11 @@ class CanvasLayer(context: Context) : View(context) {
     private var dotPoints = FloatArray(512)
     private var linePoints = FloatArray(512)
 
-    private val contentNode: RenderNode? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        RenderNode("CanvasLayerContent").apply {
-            setClipToBounds(false)
-        }
-    } else {
-        null
-    }
-
-    private var recPage: PageContent? = null
-    private var recRevision: Int = -1
-    private var recCount: Int = 0
-    private var recScale: Float = 1f
-    private var recTx: Float = 0f
-    private var recTy: Float = 0f
-    private val recBounds = RectF()
-    private var contentDirty: Boolean = true
     private var gestureActive: Boolean = false
     private var sharpenPending: Boolean = false
 
     private val sharpenRunnable = Runnable {
         sharpenPending = false
-        contentDirty = true
         invalidate()
     }
 
@@ -249,12 +225,7 @@ class CanvasLayer(context: Context) : View(context) {
 
     fun onStrokeAppended() {
         val p = page ?: return
-        if (recPage === p && recRevision == p.revision - 1 && p.strokes.lastOrNull()?.brushKind != BrushKind.HIGHLIGHTER) {
-            recRevision = p.revision
-        } else {
-            contentDirty = true
-        }
-        invalidate()
+        onStrokeAppended(p)
     }
 
     fun onStrokeAppended(page: PageContent) {
@@ -263,7 +234,7 @@ class CanvasLayer(context: Context) : View(context) {
     }
 
     fun invalidateContent() {
-        contentDirty = true
+        page?.let { pageRenderCache.invalidate(it) }
         invalidate()
     }
 
@@ -273,20 +244,11 @@ class CanvasLayer(context: Context) : View(context) {
         } else {
             pageRenderCache.discardAll()
         }
-        contentDirty = true
         invalidate()
     }
 
     fun trimCache() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            contentNode?.discardDisplayList()
-        }
         pageRenderCache.discardAll()
-        recPage = null
-        recRevision = -1
-        recCount = 0
-        recBounds.setEmpty()
-        contentDirty = true
         retainedStack = null
         retainedResidentVersion = -1
     }
@@ -304,11 +266,6 @@ class CanvasLayer(context: Context) : View(context) {
 
     fun insidePage(wx: Float, wy: Float): Boolean {
         return wx in 0f..pageW && wy in 0f..pageH
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        contentDirty = true
     }
 
     override fun onDetachedFromWindow() {
@@ -736,11 +693,7 @@ class CanvasLayer(context: Context) : View(context) {
 
         drawImages(canvas, p, viewport.worldToScreen)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && canvas.isHardwareAccelerated && contentNode != null) {
-            drawStrokesAccelerated(canvas, p, contentNode)
-        } else {
-            drawStrokesDirect(canvas, p, 0, p.strokes.size)
-        }
+        pageRenderCache.draw(canvas, p, viewport.worldToScreen, viewport.scale, gestureActive || sharpenPending)
 
         val texts = p.texts
         val textCount = texts.size
@@ -783,128 +736,6 @@ class CanvasLayer(context: Context) : View(context) {
                 tmpMatrix
             )
             visibleImages.clear()
-        }
-    }
-
-    private fun drawStrokesAccelerated(canvas: Canvas, p: PageContent, node: RenderNode) {
-        val strokes = p.strokes
-        val currentSize = strokes.size
-
-        var needRecord = false
-        if (p !== recPage || contentDirty || !node.hasDisplayList() || currentSize < recCount) {
-            needRecord = true
-        } else if (p.revision != recRevision) {
-            needRecord = true
-        } else if (!gestureActive && !sharpenPending && viewport.scale != recScale) {
-            needRecord = true
-        } else if (gestureActive && recScale > 0f) {
-            val k = viewport.scale / recScale
-            if (k < 0.5f || k > 2.0f) {
-                needRecord = true
-            }
-        }
-
-        if (needRecord) {
-            record(p, node)
-        }
-
-        val k = if (recScale > 0f) viewport.scale / recScale else 1f
-        val saveCount = canvas.save()
-        canvas.translate(viewport.tx - k * recTx, viewport.ty - k * recTy)
-        canvas.scale(k, k)
-        canvas.drawRenderNode(node)
-        canvas.restoreToCount(saveCount)
-
-        val pendingCount = currentSize - recCount
-        if (pendingCount > 0) {
-            drawStrokesDirect(canvas, p, recCount, currentSize)
-            if (pendingCount > 32 && !gestureActive) {
-                record(p, node)
-            }
-        }
-    }
-
-    private fun record(p: PageContent, node: RenderNode) {
-        Trace.beginSection("Tulis.record")
-        try {
-            recPage = p
-            recRevision = p.revision
-            recCount = p.strokes.size
-            recScale = viewport.scale
-            recTx = viewport.tx
-            recTy = viewport.ty
-            contentDirty = false
-
-            val strokes = p.strokes
-            val strokeCount = strokes.size
-
-            if (strokeCount == 0) {
-                recBounds.setEmpty()
-                node.setPosition(0, 0, 0, 0)
-                val renderCanvas = node.beginRecording(1, 1)
-                node.endRecording()
-                return
-            }
-
-            var hasUnion = false
-            for (i in 0 until strokeCount) {
-                val item = strokes[i]
-                if (item.worldBounds(strokeBoundsRect)) {
-                    viewport.worldToScreen.mapRect(strokeBoundsRect)
-                    if (!hasUnion) {
-                        recBounds.set(strokeBoundsRect)
-                        hasUnion = true
-                    } else {
-                        recBounds.union(strokeBoundsRect)
-                    }
-                }
-            }
-
-            if (!hasUnion) {
-                recBounds.setEmpty()
-                node.setPosition(0, 0, 0, 0)
-                val renderCanvas = node.beginRecording(1, 1)
-                node.endRecording()
-                return
-            }
-
-            val margin = 8f * density
-            val left = floor(recBounds.left - margin).toInt()
-            val top = floor(recBounds.top - margin).toInt()
-            val right = ceil(recBounds.right + margin).toInt()
-            val bottom = ceil(recBounds.bottom + margin).toInt()
-
-            val nodeWidth = max(1, right - left)
-            val nodeHeight = max(1, bottom - top)
-
-            recBounds.set(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
-            node.setPosition(left, top, right, bottom)
-
-            val renderCanvas = node.beginRecording(nodeWidth, nodeHeight)
-            try {
-                renderCanvas.translate(-left.toFloat(), -top.toFloat())
-                forEachInDrawOrder(strokes) { strokeItem ->
-                    tmpItemMatrix.set(viewport.worldToScreen)
-                    InkBridge.draw(strokeRenderer, renderCanvas, strokeItem, tmpItemMatrix, tmpMatrix)
-                }
-            } finally {
-                node.endRecording()
-            }
-        } finally {
-            Trace.endSection()
-        }
-    }
-
-    private fun drawStrokesDirect(canvas: Canvas, p: PageContent, startIndex: Int, endIndex: Int) {
-        val strokes = p.strokes
-        forEachInDrawOrder(strokes, startIndex, endIndex) { strokeItem ->
-            if (strokeItem.worldBounds(strokeBoundsRect)) {
-                if (!RectF.intersects(strokeBoundsRect, visibleWorldRect)) {
-                    return@forEachInDrawOrder
-                }
-            }
-            tmpItemMatrix.set(viewport.worldToScreen)
-            InkBridge.draw(strokeRenderer, canvas, strokeItem, tmpItemMatrix, tmpMatrix)
         }
     }
 
