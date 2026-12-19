@@ -4,6 +4,15 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-19
+
+### Diubah
+- Halaman dibuka dan disimpan jauh lebih cepat, terutama pada notebook tebal dan halaman yang penuh tulisan.
+- Menghapus, mengurungkan, dan memindahkan goresan hanya menggambar ulang bagian yang berubah, bukan seluruh halaman.
+- Geser cepat melewati banyak halaman tidak lagi memuat halaman yang sudah terlewat, dan geser di mode Infinite tidak menggambar ulang semua goresan.
+- Panel halaman di tablet hanya menyiapkan halaman yang terlihat, sehingga notebook dengan ratusan halaman lebih ringan saat dibuka.
+- Thumbnail di beranda disimpan lebih lama di memori sehingga tidak dimuat ulang setiap kali digulir.
+
 ## [0.5.1] - 2026-12-14
 
 ### Diperbaiki
@@ -79,7 +88,8 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 - Publikasi catatan sebagai `.md` dan PNG ke vault, ganti nama catatan, penyelesaian konflik
 - Pulihkan notebook dari vault dan hapus dari vault
 
-[Unreleased]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Fadhil-Sabar/tulis/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Fadhil-Sabar/tulis/compare/v0.4.0...v0.4.1
