@@ -10,11 +10,15 @@ import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
 import io.github.fadhil_sabar.tulis.canvas.NoteCanvasView
+import io.github.fadhil_sabar.tulis.ink.StrokeItem
 import io.github.fadhil_sabar.tulis.model.ImageDraw
 import io.github.fadhil_sabar.tulis.model.ImageProvider
 import io.github.fadhil_sabar.tulis.model.PageContent
 import kotlin.math.abs
 import kotlin.math.max
+
+private const val BOUNDS_ONLY_STROKE_COUNT = 3000
+private const val MIN_SEGMENT_PX_SQ = 0.5625f
 
 class MinimapView @JvmOverloads constructor(
     context: Context,
@@ -29,6 +33,10 @@ class MinimapView @JvmOverloads constructor(
             if (field !== value) {
                 field = value
                 lastRevision = -1
+                lastStrokeCount = -1
+                lastStroke = null
+                lastTextCount = 0
+                lastImageCount = 0
                 refresh()
             }
         }
@@ -98,6 +106,12 @@ class MinimapView @JvmOverloads constructor(
     private var boundsPage: PageContent? = null
     private var boundsRevision = -1
     private var hasCachedContentBounds = false
+    private val segmentBuf = FloatArray(4096)
+    private var segmentCount = 0
+    private var lastStrokeCount = -1
+    private var lastStroke: StrokeItem? = null
+    private var lastTextCount = 0
+    private var lastImageCount = 0
 
     init {
         background = bgDrawable
@@ -137,10 +151,17 @@ class MinimapView @JvmOverloads constructor(
         }
 
         if (needsRedraw) {
-            updateCachedBitmap(cv, mapW.toInt(), mapH.toInt(), worldMapRect)
-            cachedWorldMapRect.set(worldMapRect)
+            val bmpW = mapW.toInt()
+            val bmpH = mapH.toInt()
+            if (page != null && canAppendStrokes(page, currentRev, bmpW, bmpH)) {
+                appendStrokes(page, bmpW, bmpH)
+            } else {
+                updateCachedBitmap(cv, bmpW, bmpH, worldMapRect)
+                cachedWorldMapRect.set(worldMapRect)
+            }
             lastRevision = currentRev
             lastPage = page
+            recordDrawState(page)
         }
 
         invalidate()
@@ -231,6 +252,101 @@ class MinimapView @JvmOverloads constructor(
         out.inset(-pad, -pad)
     }
 
+    private fun canAppendStrokes(page: PageContent, rev: Int, bmpW: Int, bmpH: Int): Boolean {
+        if (page !== lastPage || lastStrokeCount < 0) return false
+        val bmp = cachedBitmap ?: return false
+        if (bmp.width != bmpW || bmp.height != bmpH) return false
+        if (hasWorldBoundsChangedSignificantly(cachedWorldMapRect, worldMapRect)) return false
+        if (pendingImageNames.isNotEmpty()) return false
+        val strokeCount = page.strokes.size
+        if (strokeCount <= lastStrokeCount) return false
+        if (lastStrokeCount > 0 && page.strokes[lastStrokeCount - 1] !== lastStroke) return false
+        if (page.texts.size != lastTextCount || page.images.size != lastImageCount) return false
+        if (rev != lastRevision + (strokeCount - lastStrokeCount)) return false
+        return (strokeCount > BOUNDS_ONLY_STROKE_COUNT) == (lastStrokeCount > BOUNDS_ONLY_STROKE_COUNT)
+    }
+
+    private fun appendStrokes(page: PageContent, bmpW: Int, bmpH: Int) {
+        val canvas = cachedCanvas ?: return
+        val strokes = page.strokes
+        val world = cachedWorldMapRect
+        val rw = max(1f, world.width())
+        val rh = max(1f, world.height())
+        val scale = minOf(bmpW / rw, bmpH / rh)
+        val ox = (bmpW - rw * scale) * 0.5f - world.left * scale
+        val oy = (bmpH - rh * scale) * 0.5f - world.top * scale
+        drawStrokeRange(canvas, strokes, lastStrokeCount, strokes.size, strokes.size > BOUNDS_ONLY_STROKE_COUNT, scale, ox, oy)
+    }
+
+    private fun recordDrawState(page: PageContent?) {
+        if (page == null) {
+            lastStrokeCount = -1
+            lastStroke = null
+            return
+        }
+        lastStrokeCount = page.strokes.size
+        lastStroke = page.strokes.lastOrNull()
+        lastTextCount = page.texts.size
+        lastImageCount = page.images.size
+    }
+
+    private fun drawStrokeRange(
+        canvas: Canvas,
+        strokes: List<StrokeItem>,
+        from: Int,
+        to: Int,
+        boundsOnly: Boolean,
+        scale: Float,
+        ox: Float,
+        oy: Float
+    ) {
+        for (i in from until to) {
+            val stroke = strokes[i]
+            if (!stroke.worldBounds(strokeBounds)) continue
+            val pts = if (boundsOnly) null else stroke.worldPoints()
+            if (pts == null || pts.size < 4) {
+                val l = strokeBounds.left * scale + ox
+                val t = strokeBounds.top * scale + oy
+                val r = strokeBounds.right * scale + ox
+                val b = strokeBounds.bottom * scale + oy
+                canvas.drawRect(l, t, r, b, strokePaint)
+                continue
+            }
+            val ptCount = pts.size
+            var px = pts[0] * scale + ox
+            var py = pts[1] * scale + oy
+            var j = 2
+            while (j < ptCount) {
+                val nx = pts[j] * scale + ox
+                val ny = pts[j + 1] * scale + oy
+                val dx = nx - px
+                val dy = ny - py
+                if (j + 2 >= ptCount || dx * dx + dy * dy >= MIN_SEGMENT_PX_SQ) {
+                    addSegment(canvas, px, py, nx, ny)
+                    px = nx
+                    py = ny
+                }
+                j += 2
+            }
+        }
+        flushSegments(canvas)
+    }
+
+    private fun addSegment(canvas: Canvas, x0: Float, y0: Float, x1: Float, y1: Float) {
+        if (segmentCount == segmentBuf.size) flushSegments(canvas)
+        segmentBuf[segmentCount] = x0
+        segmentBuf[segmentCount + 1] = y0
+        segmentBuf[segmentCount + 2] = x1
+        segmentBuf[segmentCount + 3] = y1
+        segmentCount += 4
+    }
+
+    private fun flushSegments(canvas: Canvas) {
+        if (segmentCount == 0) return
+        canvas.drawLines(segmentBuf, 0, segmentCount, strokePaint)
+        segmentCount = 0
+    }
+
     private fun updateCachedBitmap(cv: NoteCanvasView, bmpW: Int, bmpH: Int, world: RectF) {
         if (bmpW <= 0 || bmpH <= 0) return
         var bmp = cachedBitmap
@@ -276,39 +392,7 @@ class MinimapView @JvmOverloads constructor(
             )
         }
 
-        val strokeCount = strokes.size
-        val drawOnlyBounds = strokeCount > 3000
-
-        for (i in 0 until strokeCount) {
-            val stroke = strokes[i]
-            if (stroke.worldBounds(strokeBounds)) {
-                val l = strokeBounds.left * scale + ox
-                val t = strokeBounds.top * scale + oy
-                val r = strokeBounds.right * scale + ox
-                val b = strokeBounds.bottom * scale + oy
-                if (drawOnlyBounds) {
-                    canvas.drawRect(l, t, r, b, strokePaint)
-                } else {
-                    val pts = stroke.worldPoints()
-                    val ptCount = pts.size
-                    if (ptCount >= 4) {
-                        var px = pts[0] * scale + ox
-                        var py = pts[1] * scale + oy
-                        var j = 2
-                        while (j < ptCount) {
-                            val nx = pts[j] * scale + ox
-                            val ny = pts[j + 1] * scale + oy
-                            canvas.drawLine(px, py, nx, ny, strokePaint)
-                            px = nx
-                            py = ny
-                            j += 2
-                        }
-                    } else {
-                        canvas.drawRect(l, t, r, b, strokePaint)
-                    }
-                }
-            }
-        }
+        drawStrokeRange(canvas, strokes, 0, strokes.size, strokes.size > BOUNDS_ONLY_STROKE_COUNT, scale, ox, oy)
 
         val textCount = texts.size
         for (i in 0 until textCount) {
