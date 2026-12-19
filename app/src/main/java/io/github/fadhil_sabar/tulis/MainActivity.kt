@@ -76,12 +76,16 @@ class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private val mainHandler = Handler(Looper.getMainLooper())
     private val thumbExecutor = Executors.newFixedThreadPool(2)
-    private val thumbMemoryCache = object : LruCache<String, Bitmap>(32) {}
+    private val thumbMemoryCache = object : LruCache<String, Bitmap>(minOf(Runtime.getRuntime().maxMemory() / 16, 16L * 1024 * 1024).toInt()) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
+    }
 
     private var allNotebooks: List<NotebookMeta> = emptyList()
     private var folders: List<Folder> = emptyList()
     private var folderItemCounts: Map<String, Int> = emptyMap()
     private var trashCountCache = 0
+    private var metadataLoaded = false
+    private var thumbInvalidated = false
     private var metadataRefreshGeneration = 0
     private var activityResumed = false
     private var activityDestroyed = false
@@ -135,7 +139,10 @@ class MainActivity : Activity() {
         activityResumed = true
         val returnedFromEditor = returningFromEditor
         if (returningFromEditor) {
-            returningEditorId?.let { thumbMemoryCache.remove(it) }
+            returningEditorId?.let {
+                thumbMemoryCache.remove(it)
+                thumbInvalidated = true
+            }
             returningFromEditor = false
             returningEditorId = null
         }
@@ -901,13 +908,18 @@ class MainActivity : Activity() {
                 if (result != null) {
                     mainHandler.post {
                         if (!isCurrentMetadataRequest(generation)) return@post
+                        val changed = !metadataLoaded || thumbInvalidated ||
+                            allNotebooks != result.notebooks || folders != result.folders ||
+                            folderItemCounts != result.folderCounts || trashCountCache != result.trashCount
                         allNotebooks = result.notebooks
                         folders = result.folders
                         folderItemCounts = result.folderCounts
                         trashCountCache = result.trashCount
+                        thumbInvalidated = false
+                        metadataLoaded = true
                         if (currentFolderId != null && folders.none { it.id == currentFolderId }) currentFolderId = null
                         updateTrashBadge(trashCountCache)
-                        applyFilter()
+                        if (changed) applyFilter()
                     }
                 }
             }
@@ -2115,6 +2127,7 @@ class MainActivity : Activity() {
     }
 
     private fun loadThumbnailAsync(id: String, imageView: ImageView) {
+        val sameId = imageView.tag == id
         imageView.tag = id
         val cached = thumbMemoryCache.get(id)
         if (cached != null) {
@@ -2122,25 +2135,28 @@ class MainActivity : Activity() {
             return
         }
 
-        imageView.setImageBitmap(null)
+        if (!sameId) imageView.setImageBitmap(null)
 
         thumbExecutor.execute {
+            if (imageView.tag != id) return@execute
             val file: File = repo.thumbFile(id)
             if (!file.exists() || file.length() == 0L) {
                 return@execute
             }
 
-            val options = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-            BitmapFactory.decodeFile(file.absolutePath, options)
-
             var sampleSize = 1
-            val targetSize = dp(200f)
-            while (options.outWidth / (sampleSize * 2) >= targetSize &&
-                options.outHeight / (sampleSize * 2) >= targetSize
-            ) {
-                sampleSize *= 2
+            if (file.length() >= 64 * 1024) {
+                val options = BitmapFactory.Options().apply {
+                    inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeFile(file.absolutePath, options)
+
+                val targetSize = dp(200f)
+                while (options.outWidth / (sampleSize * 2) >= targetSize &&
+                    options.outHeight / (sampleSize * 2) >= targetSize
+                ) {
+                    sampleSize *= 2
+                }
             }
 
             val decodeOpts = BitmapFactory.Options().apply {
@@ -2184,6 +2200,7 @@ class MainActivity : Activity() {
             val metaIcon: IconView
             val metaText: TextView
             val menuBtn: FrameLayout
+            val holder: CardViewHolder
 
             if (convertView == null) {
                 cardView = LinearLayout(this@MainActivity).apply {
@@ -2286,10 +2303,11 @@ class MainActivity : Activity() {
                 textPad.addView(metaRow)
                 cardView.addView(textPad)
 
-                cardView.tag = CardViewHolder(thumbContainer, thumbView, titleView, metaIcon, metaText, menuBtn)
+                holder = CardViewHolder(thumbContainer, thumbView, titleView, metaIcon, metaText, menuBtn)
+                cardView.tag = holder
             } else {
                 cardView = convertView as LinearLayout
-                val holder = cardView.tag as CardViewHolder
+                holder = cardView.tag as CardViewHolder
                 thumbContainer = holder.thumbContainer
                 thumbView = holder.thumbView
                 titleView = holder.titleView
@@ -2305,30 +2323,35 @@ class MainActivity : Activity() {
             val cardSeed = meta.id.hashCode().toLong()
             val variantIdx = (position % 8).coerceAtLeast(0)
 
-            if (meta.mode == NoteMode.INFINITE) {
-                thumbContainer.background = DotGridDrawable(
-                    spacingDp = 14f,
-                    dotColor = Palette.DOT_CARD,
-                    bgColor = Palette.CARD,
-                    sketchSeed = cardSeed,
-                    sketchStroke = Palette.INK,
-                    sketchStrokeDp = 2.5f,
-                    sketchCornerDp = 14f,
-                    sketchShadowDp = 3f,
-                    sketchShadowColor = Palette.SHADOW_SOFT,
-                    sketchVariant = variantIdx
-                )
-            } else {
-                thumbContainer.background = SketchDrawable(
-                    seed = cardSeed,
-                    fill = Palette.KRAFT,
-                    stroke = Palette.INK,
-                    strokeWidthDp = 2.5f,
-                    shadowOffsetDp = 3f,
-                    shadowColor = Palette.SHADOW_SOFT,
-                    cornerDp = 14f,
-                    variant = variantIdx
-                )
+            if (holder.bgMode != meta.mode || holder.bgSeed != cardSeed || holder.bgVariant != variantIdx) {
+                holder.bgMode = meta.mode
+                holder.bgSeed = cardSeed
+                holder.bgVariant = variantIdx
+                if (meta.mode == NoteMode.INFINITE) {
+                    thumbContainer.background = DotGridDrawable(
+                        spacingDp = 14f,
+                        dotColor = Palette.DOT_CARD,
+                        bgColor = Palette.CARD,
+                        sketchSeed = cardSeed,
+                        sketchStroke = Palette.INK,
+                        sketchStrokeDp = 2.5f,
+                        sketchCornerDp = 14f,
+                        sketchShadowDp = 3f,
+                        sketchShadowColor = Palette.SHADOW_SOFT,
+                        sketchVariant = variantIdx
+                    )
+                } else {
+                    thumbContainer.background = SketchDrawable(
+                        seed = cardSeed,
+                        fill = Palette.KRAFT,
+                        stroke = Palette.INK,
+                        strokeWidthDp = 2.5f,
+                        shadowOffsetDp = 3f,
+                        shadowColor = Palette.SHADOW_SOFT,
+                        cornerDp = 14f,
+                        variant = variantIdx
+                    )
+                }
             }
 
             val rotations = floatArrayOf(-1f, 0.8f, 0.6f, -0.7f, -0.5f, 0.9f)
@@ -2357,7 +2380,11 @@ class MainActivity : Activity() {
         val countView: TextView,
         val menuBtn: FrameLayout,
         val thumbContainer: FrameLayout
-    )
+    ) {
+        var bgSeed = 0L
+        var bgUp = false
+        var bgVariant = -1
+    }
 
     private fun folderView(item: HomeItem, position: Int, convertView: View?): View {
         val card: LinearLayout
@@ -2433,16 +2460,22 @@ class MainActivity : Activity() {
         }
         val up = item as? HomeItem.UpItem
         val folder = (item as? HomeItem.FolderItem)?.folder
-        holder.thumbContainer.background = SketchDrawable(
-            seed = (folder?.id ?: "up").hashCode().toLong(),
-            fill = if (up != null) Palette.KRAFT else Palette.YELLOW,
-            stroke = Palette.INK,
-            strokeWidthDp = 2.5f,
-            shadowOffsetDp = 3f,
-            shadowColor = Palette.SHADOW_SOFT,
-            cornerDp = 14f,
-            variant = position % 8
-        )
+        val folderSeed = (folder?.id ?: "up").hashCode().toLong()
+        if (holder.bgUp != (up != null) || holder.bgSeed != folderSeed || holder.bgVariant != position % 8) {
+            holder.bgUp = up != null
+            holder.bgSeed = folderSeed
+            holder.bgVariant = position % 8
+            holder.thumbContainer.background = SketchDrawable(
+                seed = folderSeed,
+                fill = if (up != null) Palette.KRAFT else Palette.YELLOW,
+                stroke = Palette.INK,
+                strokeWidthDp = 2.5f,
+                shadowOffsetDp = 3f,
+                shadowColor = Palette.SHADOW_SOFT,
+                cornerDp = 14f,
+                variant = position % 8
+            )
+        }
         holder.iconView.icon = if (up != null) Icon.BACK else Icon.FOLDER
         holder.nameView.text = if (up != null) ".." else folder!!.name
         holder.countView.text = when {
@@ -2465,7 +2498,11 @@ class MainActivity : Activity() {
         val metaIcon: IconView,
         val metaText: TextView,
         val menuBtn: FrameLayout
-    )
+    ) {
+        var bgMode: NoteMode? = null
+        var bgSeed = 0L
+        var bgVariant = -1
+    }
 
     private class ThreeDotsView(context: Context) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
