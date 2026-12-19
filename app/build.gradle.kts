@@ -72,7 +72,7 @@ dependencies {
     implementation("androidx.ink:ink-geometry:1.0.0")
     implementation("androidx.ink:ink-strokes:1.0.0")
     implementation("androidx.ink:ink-storage:1.0.0")
-    implementation("androidx.input:input-motionprediction:1.0.0")
+    implementation("androidx.input:input-motionprediction:1.0.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20231013")
 }
