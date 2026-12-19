@@ -11,6 +11,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
@@ -25,11 +26,14 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.AbsListView
+import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
@@ -116,10 +120,9 @@ class EditorActivity : Activity() {
     private var tabletToolPanel: View? = null
     private var tabletBottomRow: LinearLayout? = null
     private var tabletToolDock: ToolDock = ToolDock.TOP
-    private var tabletThumbListContainer: LinearLayout? = null
-    private val tabletRailHighlights = mutableMapOf<Int, FrameLayout>()
-    private val tabletRailBadges = mutableMapOf<Int, TextView>()
-    private val tabletRailImages = mutableMapOf<Int, Pair<ImageView, TextView>>()
+    private var tabletRailList: ListView? = null
+    private var tabletRailPageCount = -1
+    private var tabletRailGeneration = -1
     private var tabletRailCurrentIndex = -1
     private val thumbnailTokens = java.util.concurrent.ConcurrentHashMap<Int, Long>()
     private var nextThumbnailToken = 0L
@@ -308,10 +311,9 @@ class EditorActivity : Activity() {
         tabletSidePanel = null
         tabletToolPanel = null
         tabletBottomRow = null
-        tabletThumbListContainer = null
-        tabletRailHighlights.clear()
-        tabletRailBadges.clear()
-        tabletRailImages.clear()
+        tabletRailList = null
+        tabletRailPageCount = -1
+        tabletRailGeneration = -1
         tabletRailCurrentIndex = -1
         tabletBtnDeletePage = null
         tabletSideSwitchBtn = null
@@ -1748,16 +1750,24 @@ class EditorActivity : Activity() {
             bottomMargin = dp(10f)
         })
 
-        val scroll = ScrollView(this).apply {
+        val list = ListView(this).apply {
+            divider = ColorDrawable(0)
+            dividerHeight = dp(12f)
+            selector = ColorDrawable(0)
             isVerticalScrollBarEnabled = false
+            clipToPadding = false
+            setPadding(0, 0, 0, dp(12f))
+            cacheColorHint = android.graphics.Color.TRANSPARENT
+            adapter = RailAdapter()
+            setOnItemClickListener { _, _, position, _ ->
+                if (currentPageIndex != position) {
+                    switchPage(position)
+                }
+            }
         }
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-        }
-        tabletThumbListContainer = list
-        scroll.addView(list, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        aside.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        tabletRailList = list
+        tabletRailPageCount = -1
+        aside.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val addBtn = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1830,120 +1840,39 @@ class EditorActivity : Activity() {
     }
 
     private fun refreshTabletPageRail() {
-        val list = tabletThumbListContainer ?: return
+        val list = tabletRailList ?: return
         val m = meta ?: return
-        if (list.childCount == m.pageCount) {
+        if (tabletRailPageCount == m.pageCount && tabletRailGeneration == pageStructureGeneration) {
             updateTabletRailItem(tabletRailCurrentIndex, false)
             updateTabletRailItem(currentPageIndex, true)
             tabletRailCurrentIndex = currentPageIndex
             return
         }
-        list.removeAllViews()
-        tabletRailHighlights.clear()
-        tabletRailBadges.clear()
-        tabletRailImages.clear()
+        tabletRailPageCount = m.pageCount
+        tabletRailGeneration = pageStructureGeneration
         tabletRailCurrentIndex = currentPageIndex
-
-        for (i in 0 until m.pageCount) {
-            val isCurrent = i == currentPageIndex
-            val itemContainer = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                isClickable = true
-                isFocusable = true
-                contentDescription = "Halaman ${i + 1}${if (isCurrent) ", aktif" else ""}"
-                tag = i
-                setOnClickListener {
-                    if (currentPageIndex != i) {
-                        switchPage(i)
-                    }
-                }
-            }
-
-            val cardContainer = FrameLayout(this).apply {
-                setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
-                background = if (isCurrent) {
-                    SketchDrawable(
-                        fill = Palette.YELLOW,
-                        stroke = Palette.INK,
-                        strokeWidthDp = 2.5f,
-                        shadowOffsetDp = 0f,
-                        cornerDp = 6f
-                    )
-                } else {
-                    null
-                }
-            }
-            tabletRailHighlights[i] = cardContainer
-
-            val thumbCard = FrameLayout(this).apply {
-                val baseDraw = SketchDrawable(
-                    fill = Palette.SHEET,
-                    stroke = Palette.INK,
-                    strokeWidthDp = if (isCurrent) 2f else 1.6f,
-                    shadowOffsetDp = 0f,
-                    cornerDp = 2f
-                )
-                background = baseDraw
-            }
-
-            val thumbImg = ImageView(this).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-            }
-            thumbCard.addView(thumbImg, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-
-            val numPlaceholder = TextView(this).apply {
-                text = "${i + 1}"
-                setTextColor(0x552B2724)
-                textSize = 36f
-                typeface = Fonts.hand(context, bold = true)
-                gravity = Gravity.CENTER
-            }
-            thumbCard.addView(numPlaceholder, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
-            tabletRailImages[i] = thumbImg to numPlaceholder
-
-            loadPageThumbnailAsync(i, thumbImg, numPlaceholder)
-
-            val landscapeThumb = m.orientation == PageOrientation.LANDSCAPE
-            cardContainer.addView(
-                thumbCard,
-                FrameLayout.LayoutParams(if (landscapeThumb) dp(136f) else dp(96f), if (landscapeThumb) dp(96f) else dp(136f))
-            )
-            itemContainer.addView(cardContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-
-            val numBadge = TextView(this).apply {
-                text = "${i + 1}"
-                setTextColor(Palette.INK)
-                textSize = 16f
-                typeface = Fonts.ui(context)
-                gravity = Gravity.CENTER
-                if (isCurrent) {
-                    background = SketchDrawable(
-                        fill = Palette.YELLOW,
-                        stroke = Palette.INK,
-                        strokeWidthDp = 2f,
-                        shadowOffsetDp = 0f,
-                        cornerDp = 8f
-                    )
-                    setPadding(dp(10f), 0, dp(10f), 0)
-                }
-            }
-            tabletRailBadges[i] = numBadge
-            val numLp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = if (isCurrent) dp(4f) else dp(2f)
-            }
-            itemContainer.addView(numBadge, numLp)
-
-            val itemLp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(12f)
-            }
-            list.addView(itemContainer, itemLp)
-        }
+        (list.adapter as BaseAdapter).notifyDataSetChanged()
     }
 
-    private fun updateTabletRailItem(index: Int, isCurrent: Boolean) {
-        if (index < 0) return
-        tabletRailHighlights[index]?.background = if (isCurrent) {
+    private fun railRow(index: Int): View? {
+        val list = tabletRailList ?: return null
+        for (i in 0 until list.childCount) {
+            val row = list.getChildAt(i)
+            if ((row.tag as? RailHolder)?.index == index) return row
+        }
+        return null
+    }
+
+    private fun railHolder(index: Int): RailHolder? = railRow(index)?.tag as? RailHolder
+
+    private fun railRowDescription(index: Int, isCurrent: Boolean): String {
+        return "Halaman ${index + 1}${if (isCurrent) ", aktif" else ""}"
+    }
+
+    private fun applyRailCurrent(holder: RailHolder, isCurrent: Boolean) {
+        if (holder.current == isCurrent) return
+        holder.current = isCurrent
+        holder.card.background = if (isCurrent) {
             SketchDrawable(
                 fill = Palette.YELLOW,
                 stroke = Palette.INK,
@@ -1954,21 +1883,106 @@ class EditorActivity : Activity() {
         } else {
             null
         }
-        tabletRailBadges[index]?.let { badge ->
-            badge.background = if (isCurrent) {
-                SketchDrawable(
-                    fill = Palette.YELLOW,
-                    stroke = Palette.INK,
-                    strokeWidthDp = 2f,
-                    shadowOffsetDp = 0f,
-                    cornerDp = 8f
-                )
-            } else {
-                null
-            }
-            badge.setPadding(if (isCurrent) dp(10f) else 0, 0, if (isCurrent) dp(10f) else 0, 0)
+        holder.card.setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
+        holder.sheet.strokeWidthPx = (if (isCurrent) 2f else 1.6f) * UiPrefs.systemDensity()
+        holder.badge.background = if (isCurrent) {
+            SketchDrawable(
+                fill = Palette.YELLOW,
+                stroke = Palette.INK,
+                strokeWidthDp = 2f,
+                shadowOffsetDp = 0f,
+                cornerDp = 8f
+            )
+        } else {
+            null
         }
-        tabletThumbListContainer?.getChildAt(index)?.contentDescription = "Halaman ${index + 1}${if (isCurrent) ", aktif" else ""}"
+        val badgePadding = if (isCurrent) dp(10f) else 0
+        holder.badge.setPadding(badgePadding, 0, badgePadding, 0)
+        (holder.badge.layoutParams as? LinearLayout.LayoutParams)?.topMargin = if (isCurrent) dp(4f) else dp(2f)
+        holder.badge.requestLayout()
+    }
+
+    private fun createRailRow(): View {
+        val landscapeThumb = meta?.orientation == PageOrientation.LANDSCAPE
+        val sheet = SketchDrawable(
+            fill = Palette.SHEET,
+            stroke = Palette.INK,
+            strokeWidthDp = 1.6f,
+            shadowOffsetDp = 0f,
+            cornerDp = 2f
+        )
+        val thumbCard = FrameLayout(this).apply {
+            background = sheet
+        }
+        val thumbImg = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        thumbCard.addView(thumbImg, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val numPlaceholder = TextView(this).apply {
+            setTextColor(0x552B2724)
+            textSize = 36f
+            typeface = Fonts.hand(context, bold = true)
+            gravity = Gravity.CENTER
+        }
+        thumbCard.addView(numPlaceholder, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+
+        val cardContainer = FrameLayout(this)
+        cardContainer.addView(
+            thumbCard,
+            FrameLayout.LayoutParams(if (landscapeThumb) dp(136f) else dp(96f), if (landscapeThumb) dp(96f) else dp(136f))
+        )
+
+        val numBadge = TextView(this).apply {
+            setTextColor(Palette.INK)
+            textSize = 16f
+            typeface = Fonts.ui(context)
+            gravity = Gravity.CENTER
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            addView(cardContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(numBadge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        row.tag = RailHolder(cardContainer, sheet, thumbImg, numPlaceholder, numBadge)
+        return row
+    }
+
+    private fun bindRailRow(row: View, position: Int) {
+        val holder = row.tag as RailHolder
+        val isCurrent = position == currentPageIndex
+        holder.index = position
+        holder.placeholder.text = "${position + 1}"
+        holder.badge.text = "${position + 1}"
+        applyRailCurrent(holder, isCurrent)
+        row.contentDescription = railRowDescription(position, isCurrent)
+        loadPageThumbnailAsync(position, holder.image, holder.placeholder)
+    }
+
+    private fun updateTabletRailItem(index: Int, isCurrent: Boolean) {
+        if (index < 0) return
+        val row = railRow(index) ?: return
+        applyRailCurrent(row.tag as RailHolder, isCurrent)
+        row.contentDescription = railRowDescription(index, isCurrent)
+    }
+
+    private class RailHolder(val card: FrameLayout, val sheet: SketchDrawable, val image: ImageView, val placeholder: TextView, val badge: TextView) {
+        var index = -1
+        var current: Boolean? = null
+    }
+
+    private inner class RailAdapter : BaseAdapter() {
+        override fun getCount(): Int = tabletRailPageCount.coerceAtLeast(0)
+        override fun getItem(position: Int): Any = position
+        override fun getItemId(position: Int): Long = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val row = convertView ?: createRailRow()
+            bindRailRow(row, position)
+            return row
+        }
     }
 
     private fun loadExportThumb(index: Int, imageView: ImageView, placeholder: TextView) {
@@ -4005,6 +4019,7 @@ class EditorActivity : Activity() {
                     Toast.makeText(this, "Gagal menambah halaman.", Toast.LENGTH_LONG).show()
                     return@insertPage
                 }
+                invalidatePageThumbnails()
                 m.pageCount += 1
                 m.lastPage = newIndex
                 saveMeta()
@@ -4137,6 +4152,7 @@ class EditorActivity : Activity() {
                 failedPageSaves.remove(deletedPage)
                 pageSaveFailed = failedPageSaves.isNotEmpty()
                 clearSaveFailureIfRecovered()
+                invalidatePageThumbnails()
                 m.pageCount -= 1
                 s.removeAt(deleteIdx)
                 val nextIdx = if (deleteIdx >= m.pageCount) m.pageCount - 1 else deleteIdx
@@ -4162,6 +4178,7 @@ class EditorActivity : Activity() {
                             Toast.makeText(this, "Gagal memulihkan halaman.", Toast.LENGTH_LONG).show()
                             return@insertPage
                         }
+                        invalidatePageThumbnails()
                         curStack.insertAt(deleteIdx, deletedSnapshot)
                         curMeta.pageCount = restoredCount
                         curMeta.lastPage = deleteIdx
@@ -4196,6 +4213,7 @@ class EditorActivity : Activity() {
             failedPageSaves.remove(deletedPage)
             pageSaveFailed = failedPageSaves.isNotEmpty()
             clearSaveFailureIfRecovered()
+            invalidatePageThumbnails()
             m.pageCount -= 1
             val nextIdx = if (deleteIdx >= m.pageCount) m.pageCount - 1 else deleteIdx
             currentPageIndex = nextIdx
@@ -4220,6 +4238,7 @@ class EditorActivity : Activity() {
                         Toast.makeText(this, "Gagal memulihkan halaman.", Toast.LENGTH_LONG).show()
                         return@insertPage
                     }
+                    invalidatePageThumbnails()
                     curMeta.pageCount = restoredCount
                     curMeta.lastPage = deleteIdx
                     saveMeta()
@@ -4513,9 +4532,10 @@ class EditorActivity : Activity() {
                     if (bytes != null) repo.savePageThumbBytesAsync(notebookId, index, bytes)
                     if (!isFinishing) {
                         thumbMemoryCache.put("${notebookId}_$index", bmp)
-                        tabletRailImages[index]?.let { (image, placeholder) ->
-                            image.setImageBitmap(bmp)
-                            placeholder.visibility = View.GONE
+                        railHolder(index)?.let { h ->
+                            h.image.tag = null
+                            h.image.setImageBitmap(bmp)
+                            h.placeholder.visibility = View.GONE
                         }
                     }
                 }
