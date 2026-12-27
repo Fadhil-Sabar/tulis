@@ -4,6 +4,10 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 
 ## [Unreleased]
 
+### Diperbaiki
+- Peta mini pada kanvas tak terbatas tidak lagi bergeser liar saat ditekan atau diseret, tetap terpotong di dalam bingkai, dan ikut diperbarui saat tombol Pusatkan, reset zoom, atau ukuran kanvas berubah.
+- Sentuhan telapak tangan saat menulis dengan stylus tidak lagi ikut menggeser peta mini atau mengganggu gestur kanvas.
+
 ## [0.5.2] - 2026-12-19
 
 ### Diubah

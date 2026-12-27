@@ -722,6 +722,7 @@ class EditorActivity : Activity() {
                 if (m.mode == NoteMode.INFINITE) {
                     canvasView.viewport.zoomAt(1f / canvasView.viewport.scale, canvasView.width / 2f, canvasView.height / 2f)
                     updateZoomIndicator()
+                    minimapView?.refresh()
                     saveMeta()
                 } else {
                     canvasView.toggleFitMode()
@@ -2200,6 +2201,7 @@ class EditorActivity : Activity() {
                 setOnClickListener {
                     canvasView.viewport.resetCenter(canvasView.width, canvasView.height)
                     updateZoomIndicator()
+                    minimapView?.refresh()
                     saveMeta()
                 }
             }
@@ -2239,6 +2241,7 @@ class EditorActivity : Activity() {
                 setOnClickListener {
                     canvasView.viewport.zoomAt(1f / canvasView.viewport.scale, canvasView.width / 2f, canvasView.height / 2f)
                     updateZoomIndicator()
+                    minimapView?.refresh()
                     saveMeta()
                 }
             }
@@ -2654,6 +2657,7 @@ class EditorActivity : Activity() {
             setOnClickListener {
                 canvasView.viewport.resetCenter(canvasView.width, canvasView.height)
                 updateZoomIndicator()
+                minimapView?.refresh()
                 saveMeta()
             }
         }
@@ -2693,6 +2697,7 @@ class EditorActivity : Activity() {
             setOnClickListener {
                 canvasView.viewport.zoomAt(1f / canvasView.viewport.scale, canvasView.width / 2f, canvasView.height / 2f)
                 updateZoomIndicator()
+                minimapView?.refresh()
                 saveMeta()
             }
         }

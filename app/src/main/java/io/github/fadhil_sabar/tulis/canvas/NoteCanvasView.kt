@@ -8,6 +8,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.os.Build
 import android.util.AttributeSet
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -164,6 +165,8 @@ class NoteCanvasView @JvmOverloads constructor(
     private var downTouchY = 0f
 
     private val touchSlop: Int
+    private val minFlingVelocity: Int
+    private val maxFlingVelocity: Int
     private val scroller: OverScroller
     private var velocityTracker: VelocityTracker? = null
     private val scaleDetector: ScaleGestureDetector
@@ -374,7 +377,14 @@ class NoteCanvasView @JvmOverloads constructor(
         get() = 10f * resources.displayMetrics.density
     private val tapMinSeparationPx: Float
         get() = 40f * resources.displayMetrics.density
-    private var lastStylusEventTime = Long.MIN_VALUE / 2
+    private val stylusWindow = StylusWindowTracker()
+    private val viewportSnapshot = ViewportRollbackSnapshot()
+    private var fingerGestureSuppressed = false
+    private var scaleDetectorFed = false
+    private var fingerPanSlopPassed = false
+    private var pinchFocusInitialized = false
+    private var lastPinchFocusX = 0f
+    private var lastPinchFocusY = 0f
 
     private val flingRunnable = object : Runnable {
         override fun run() {
@@ -403,9 +413,23 @@ class NoteCanvasView @JvmOverloads constructor(
 
     private val scaleListener = object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
+            if (!canApplyPinchScale()) return false
             val factor = detector.scaleFactor
             val focusX = detector.focusX
             val focusY = detector.focusY
+            val fdx: Float
+            val fdy: Float
+            if (pinchFocusInitialized) {
+                fdx = focusX - lastPinchFocusX
+                fdy = focusY - lastPinchFocusY
+            } else {
+                pinchFocusInitialized = true
+                fdx = 0f
+                fdy = 0f
+            }
+            lastPinchFocusX = focusX
+            lastPinchFocusY = focusY
+            viewportSnapshot.markMove(fdx, fdy)
             hasUserMovedViewport = true
             viewport.zoomAt(factor, focusX, focusY)
             clampViewportIfNeeded()
@@ -441,6 +465,8 @@ class NoteCanvasView @JvmOverloads constructor(
     init {
         val vc = ViewConfiguration.get(context)
         touchSlop = vc.scaledTouchSlop
+        minFlingVelocity = vc.scaledMinimumFlingVelocity
+        maxFlingVelocity = vc.scaledMaximumFlingVelocity
         scroller = OverScroller(context)
         scaleDetector = ScaleGestureDetector(context, scaleListener).apply {
             isQuickScaleEnabled = false
@@ -627,6 +653,7 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     fun centerWorldOn(wx: Float, wy: Float) {
+        cancelFling()
         commitPendingShape()
         if (mode == NoteMode.INFINITE) {
             val scale = viewport.scale
@@ -1118,6 +1145,11 @@ class NoteCanvasView @JvmOverloads constructor(
         clearSelection()
         cancelHold()
         cancelFling()
+        fingerGestureSuppressed = false
+        scaleDetectorFed = false
+        fingerPanSlopPassed = false
+        pinchFocusInitialized = false
+        viewportSnapshot.clear()
         recycleVelocityTracker()
         activeStrokeId?.let { id ->
             cancelLive(null, id)
@@ -1142,35 +1174,146 @@ class NoteCanvasView @JvmOverloads constructor(
         }
     }
 
-    private fun isStylusTool(toolType: Int): Boolean {
-        return toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
+    private fun isStylusTool(toolType: Int): Boolean =
+        toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
+
+    private fun palmThresholdPx(): Float =
+        PalmRejectionPolicy.PALM_MAJOR_THRESHOLD_DP * density
+
+    private fun hasStylusPointer(event: MotionEvent): Boolean {
+        for (i in 0 until event.pointerCount) {
+            if (isStylusTool(event.getToolType(i))) return true
+        }
+        return false
     }
 
-    private fun isPalmTouch(event: MotionEvent, pointerIndex: Int): Boolean {
-        val toolType = event.getToolType(pointerIndex)
-        if (toolType == MotionEvent.TOOL_TYPE_FINGER) {
-            val touchMajor = event.getTouchMajor(pointerIndex)
-            val thresholdPx = 40f * resources.displayMetrics.density
-            if (touchMajor > thresholdPx) {
+    private fun hasNonStylusNonMousePointer(event: MotionEvent, excludedIndex: Int = -1): Boolean {
+        for (i in 0 until event.pointerCount) {
+            if (i == excludedIndex) continue
+            if (PalmRejectionPolicy.isFingerOrUnknownTool(event.getToolType(i))) return true
+        }
+        return false
+    }
+
+    private fun hasPalmSizedFingerOrUnknown(event: MotionEvent): Boolean {
+        val thresholdPx = palmThresholdPx()
+        for (i in 0 until event.pointerCount) {
+            if (PalmRejectionPolicy.isPalmSized(PalmRejectionPolicy.isFingerOrUnknownTool(event.getToolType(i)), event.getTouchMajor(i), thresholdPx)) {
                 return true
             }
         }
         return false
     }
 
+    internal fun shouldRejectPalm(event: MotionEvent, pointerIndex: Int): Boolean {
+        if (pointerIndex !in 0 until event.pointerCount) return false
+        return PalmRejectionPolicy.shouldRejectPointer(
+            isFingerOrUnknown = PalmRejectionPolicy.isFingerOrUnknownTool(event.getToolType(pointerIndex)),
+            touchMajorPx = event.getTouchMajor(pointerIndex),
+            palmThresholdPx = palmThresholdPx(),
+            eventTimeMs = event.eventTime,
+            lastStylusEventTimeMs = stylusWindow.lastEventTimeMs,
+            hasStylusEventTime = stylusWindow.hasEventTime,
+            stylusActive = isStylusActive || hasStylusPointer(event)
+        )
+    }
+
+    private fun canApplyPinchScale(): Boolean =
+        gestureState == GestureState.PINCH && !isStylusActive && !fingerGestureSuppressed
+
+    private fun feedScaleDetector(event: MotionEvent) {
+        if (isStylusActive || fingerGestureSuppressed || hasStylusPointer(event)) {
+            resetScaleDetector(event)
+            return
+        }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            scaleDetectorFed = true
+        } else if (!scaleDetectorFed) {
+            return
+        }
+        scaleDetector.onTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            scaleDetectorFed = false
+        }
+    }
+
+    private fun resetScaleDetector(source: MotionEvent) {
+        if (!scaleDetectorFed) return
+        scaleDetectorFed = false
+        val cancel = MotionEvent.obtain(source)
+        cancel.action = MotionEvent.ACTION_CANCEL
+        scaleDetector.onTouchEvent(cancel)
+        cancel.recycle()
+    }
+
+    private fun rollbackViewportIfBounded(eventTimeMs: Long) {
+        if (!viewportSnapshot.shouldRollback(
+                eventTimeMs = eventTimeMs,
+                currentScale = viewport.scale,
+                maxPanPx = PalmRejectionPolicy.ROLLBACK_MAX_DISTANCE_DP * density
+            )
+        ) {
+            viewportSnapshot.clear()
+            return
+        }
+        val restoreScale = viewportSnapshot.scale
+        val restoreTx = viewportSnapshot.tx
+        val restoreTy = viewportSnapshot.ty
+        val restoreMoved = viewportSnapshot.hasUserMovedViewport
+        viewportSnapshot.clear()
+        viewport.set(restoreScale, restoreTx, restoreTy)
+        hasUserMovedViewport = restoreMoved
+        clampViewportIfNeeded()
+        notifyViewportChanged()
+    }
+
+    private fun suppressContaminatedFingerGesture(event: MotionEvent, rollback: Boolean) {
+        tapCandidate = false
+        resetScaleDetector(event)
+        handleTouchCancel(event)
+        if (rollback) {
+            rollbackViewportIfBounded(event.eventTime)
+        }
+        fingerGestureSuppressed = true
+        endGesture()
+    }
+
+    private fun startPan(event: MotionEvent, isStylus: Boolean, toolType: Int) {
+        gestureState = GestureState.PAN
+        if (!isStylus && PalmRejectionPolicy.isFingerOrUnknownTool(toolType)) {
+            fingerPanSlopPassed = false
+            viewportSnapshot.capture(
+                eventTimeMs = event.eventTime,
+                scale = viewport.scale,
+                tx = viewport.tx,
+                ty = viewport.ty,
+                hasUserMovedViewport = hasUserMovedViewport
+            )
+        } else {
+            fingerPanSlopPassed = true
+            viewportSnapshot.clear()
+            canvasLayer.setViewportGestureActive(true)
+        }
+    }
+
     override fun onHoverEvent(event: MotionEvent): Boolean {
-        if (event.pointerCount > 0 && isStylusTool(event.getToolType(0))) {
-            lastStylusEventTime = event.eventTime
+        for (i in 0 until event.pointerCount) {
+            if (isStylusTool(event.getToolType(i))) {
+                stylusWindow.record(event.eventTime)
+                break
+            }
         }
         return super.onHoverEvent(event)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!isEnabled) {
+            resetScaleDetector(event)
             if (gestureState != GestureState.NONE || activeStrokeId != null || pending != null) {
                 handleTouchCancel(event)
                 endGesture()
             }
+            fingerGestureSuppressed = false
             return false
         }
         val action = event.actionMasked
@@ -1179,63 +1322,96 @@ class NoteCanvasView @JvmOverloads constructor(
         for (i in 0 until event.pointerCount) {
             val tt = event.getToolType(i)
             checkStylusDetected(tt)
-            if (isStylusTool(tt)) lastStylusEventTime = event.eventTime
+            if (isStylusTool(tt)) stylusWindow.record(event.eventTime)
         }
 
-        if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_CANCEL) {
-            if ((event.flags and MotionEvent.FLAG_CANCELED) != 0) {
-                if (action == MotionEvent.ACTION_CANCEL || (activePointerId != MotionEvent.INVALID_POINTER_ID && event.getPointerId(actionIndex) == activePointerId)) {
-                    handleTouchCancel(event)
-                    endGesture()
-                    return true
-                }
+        val isCanceled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            (event.flags and MotionEvent.FLAG_CANCELED) != 0
+        if (action == MotionEvent.ACTION_CANCEL || (action == MotionEvent.ACTION_UP && isCanceled)) {
+            resetScaleDetector(event)
+            handleTouchCancel(event)
+            if (!isStylusActive) {
+                rollbackViewportIfBounded(event.eventTime)
             }
+            endGesture()
+            fingerGestureSuppressed = false
+            return true
         }
 
-        if (isStylusActive) {
+        if (action != MotionEvent.ACTION_DOWN && isStylusActive) {
             val activeIndex = event.findPointerIndex(activePointerId)
-            if (activeIndex >= 0) {
-                val activeToolType = event.getToolType(activeIndex)
-                if (!isStylusTool(activeToolType)) {
-                    isStylusActive = false
-                }
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                isStylusActive = false
+            val activeStillStylus = activeIndex >= 0 && isStylusTool(event.getToolType(activeIndex))
+            if (!activeStillStylus) {
+                handleTouchCancel(event)
+                resetScaleDetector(event)
+                endGesture()
+                fingerGestureSuppressed = action != MotionEvent.ACTION_UP &&
+                    hasNonStylusNonMousePointer(event, excludedIndex = if (action == MotionEvent.ACTION_POINTER_UP) actionIndex else -1)
+                return true
             }
         }
 
-        if (!isStylusActive) {
-            scaleDetector.onTouchEvent(event)
+        if (action == MotionEvent.ACTION_POINTER_UP && isCanceled) {
+            val canceledId = event.getPointerId(actionIndex)
+            val canceledTool = event.getToolType(actionIndex)
+            if (activePointerId != MotionEvent.INVALID_POINTER_ID && canceledId == activePointerId) {
+                resetScaleDetector(event)
+                handleTouchCancel(event)
+                if (!isStylusActive) {
+                    rollbackViewportIfBounded(event.eventTime)
+                }
+                if (hasNonStylusNonMousePointer(event, excludedIndex = actionIndex)) {
+                    fingerGestureSuppressed = true
+                }
+                endGesture()
+                return true
+            } else if (isStylusActive) {
+                if (PalmRejectionPolicy.isFingerOrUnknownTool(canceledTool)) {
+                    fingerGestureSuppressed = true
+                }
+                return true
+            } else if (PalmRejectionPolicy.isFingerOrUnknownTool(canceledTool)) {
+                suppressContaminatedFingerGesture(event, rollback = true)
+                return true
+            }
         }
 
         when (action) {
             MotionEvent.ACTION_DOWN -> {
+                if (gestureState != GestureState.NONE || activeStrokeId != null) {
+                    activeStrokeId?.let { id ->
+                        cancelLive(null, id)
+                        activeStrokeId = null
+                    }
+                    handleTouchCancel(event)
+                    endGesture()
+                }
                 tapCandidate = false
                 tapPointersEverExceeded = false
                 tapPointerCount = 0
-                if (!isStylusActive && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
-                    event.eventTime - lastStylusEventTime > 500L
-                ) {
+                fingerGestureSuppressed = false
+                resetScaleDetector(event)
+                viewportSnapshot.clear()
+
+                if (shouldRejectPalm(event, 0)) {
+                    fingerGestureSuppressed = true
+                    gestureState = GestureState.NONE
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    isStylusActive = false
+                    recycleVelocityTracker()
+                    return true
+                }
+
+                cancelFling()
+
+                val toolType = event.getToolType(0)
+                val isStylus = isStylusTool(toolType)
+                if (!isStylus && toolType == MotionEvent.TOOL_TYPE_FINGER && !stylusWindow.isRecent(event.eventTime)) {
                     tapCandidate = true
                     tapStartTime = event.eventTime
                     tapPointerCount = 1
                     tapDownX[0] = event.x
                     tapDownY[0] = event.y
-                }
-
-                cancelFling()
-                if (isPalmTouch(event, 0)) {
-                    tapCandidate = false
-                    gestureState = GestureState.NONE
-                    activePointerId = MotionEvent.INVALID_POINTER_ID
-                    isStylusActive = false
-                    return true
-                }
-
-                val toolType = event.getToolType(0)
-                val isStylus = isStylusTool(toolType)
-                if (isStylus) {
-                    tapCandidate = false
                 }
                 activePointerId = event.getPointerId(0)
                 isStylusActive = isStylus
@@ -1248,6 +1424,9 @@ class NoteCanvasView @JvmOverloads constructor(
                 velocityTracker?.addMovement(event)
 
                 handleTouchDown(event, isStylus, toolType, 0)
+                if (!isStylus) {
+                    feedScaleDetector(event)
+                }
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -1257,9 +1436,19 @@ class NoteCanvasView @JvmOverloads constructor(
 
                 if (newIsStylus) {
                     tapCandidate = false
-                    if (!isStylusActive) {
-                        handleTouchCancel(event)
-                        endGesture()
+                    if (isStylusActive) {
+                        if (hasNonStylusNonMousePointer(event, excludedIndex = newPointerIndex)) {
+                            fingerGestureSuppressed = true
+                        }
+                        resetScaleDetector(event)
+                        return true
+                    }
+                    handleTouchCancel(event)
+                    rollbackViewportIfBounded(event.eventTime)
+                    endGesture()
+                    resetScaleDetector(event)
+                    if (hasNonStylusNonMousePointer(event, excludedIndex = newPointerIndex)) {
+                        fingerGestureSuppressed = true
                     }
                     cancelFling()
                     activePointerId = event.getPointerId(newPointerIndex)
@@ -1273,40 +1462,59 @@ class NoteCanvasView @JvmOverloads constructor(
                     velocityTracker?.addMovement(event)
 
                     handleTouchDown(event, true, newToolType, newPointerIndex)
+                } else if (isStylusActive) {
+                    tapCandidate = false
+                    if (PalmRejectionPolicy.isFingerOrUnknownTool(newToolType)) {
+                        fingerGestureSuppressed = true
+                    }
+                    resetScaleDetector(event)
+                } else if (fingerGestureSuppressed) {
+                    tapCandidate = false
+                    resetScaleDetector(event)
+                    return true
+                } else if (shouldRejectPalm(event, newPointerIndex) || hasPalmSizedFingerOrUnknown(event)) {
+                    suppressContaminatedFingerGesture(event, rollback = true)
+                    return true
                 } else {
-                    if (isStylusActive) {
-                        tapCandidate = false
-                    } else {
-                        if (tapCandidate) {
-                            val count = event.pointerCount
-                            if (count in 2..3 && !tapPointersEverExceeded) {
-                                tapPointerCount = maxOf(tapPointerCount, count)
-                                val maxIdx = minOf(count - 1, 4)
-                                for (i in 0..maxIdx) {
-                                    tapDownX[i] = event.getX(i)
-                                    tapDownY[i] = event.getY(i)
-                                }
-                                if (isPalmTouch(event, newPointerIndex) ||
-                                    (count == 2 && hypot(
-                                        (event.getX(1) - event.getX(0)).toDouble(),
-                                        (event.getY(1) - event.getY(0)).toDouble()
-                                    ) < tapMinSeparationPx)
-                                ) {
-                                    tapCandidate = false
-                                }
-                            } else {
-                                tapCandidate = false
-                                tapPointersEverExceeded = true
+                    if (tapCandidate) {
+                        val count = event.pointerCount
+                        if (count in 2..3 && !tapPointersEverExceeded) {
+                            tapPointerCount = maxOf(tapPointerCount, count)
+                            val maxIdx = minOf(count - 1, 4)
+                            for (i in 0..maxIdx) {
+                                tapDownX[i] = event.getX(i)
+                                tapDownY[i] = event.getY(i)
                             }
-                        }
-                        if (!isPalmTouch(event, newPointerIndex) && event.pointerCount >= 2) {
-                            switchToPinch(event)
+                            if (count == 2 && hypot(
+                                    (event.getX(1) - event.getX(0)).toDouble(),
+                                    (event.getY(1) - event.getY(0)).toDouble()
+                                ) < tapMinSeparationPx
+                            ) {
+                                tapCandidate = false
+                            }
+                        } else {
+                            tapCandidate = false
+                            tapPointersEverExceeded = true
                         }
                     }
+                    if (event.pointerCount >= 2) {
+                        switchToPinch(event)
+                    }
+                    feedScaleDetector(event)
                 }
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (!isStylusActive) {
+                    if (fingerGestureSuppressed) {
+                        return true
+                    }
+                    if (hasPalmSizedFingerOrUnknown(event)) {
+                        suppressContaminatedFingerGesture(event, rollback = true)
+                        return true
+                    }
+                    feedScaleDetector(event)
+                }
                 if (tapCandidate) {
                     val count = event.pointerCount
                     if (count > 3 || tapPointersEverExceeded) {
@@ -1370,6 +1578,29 @@ class NoteCanvasView @JvmOverloads constructor(
                 val upIndex = actionIndex
                 val upPointerId = event.getPointerId(upIndex)
 
+                if (isStylusActive) {
+                    if (upPointerId == activePointerId) {
+                        handleTouchUp(event)
+                        endGesture()
+                        if (hasNonStylusNonMousePointer(event, excludedIndex = upIndex)) {
+                            fingerGestureSuppressed = true
+                            resetScaleDetector(event)
+                        }
+                    } else if (PalmRejectionPolicy.isFingerOrUnknownTool(event.getToolType(upIndex)) && hasPalmSizedFingerOrUnknown(event)) {
+                        fingerGestureSuppressed = true
+                    }
+                    return true
+                }
+
+                if (fingerGestureSuppressed) {
+                    return true
+                }
+
+                if (hasPalmSizedFingerOrUnknown(event)) {
+                    suppressContaminatedFingerGesture(event, rollback = true)
+                    return true
+                }
+
                 if (tapCandidate) {
                     val duration = event.eventTime - tapStartTime
                     if (duration < 250L && (tapPointerCount == 2 || tapPointerCount == 3) && !tapPointersEverExceeded) {
@@ -1387,6 +1618,7 @@ class NoteCanvasView @JvmOverloads constructor(
                         if (ok) {
                             val triggeredCount = tapPointerCount
                             tapCandidate = false
+                            resetScaleDetector(event)
                             if (gestureState == GestureState.DRAW) {
                                 motionPredictor.record(event)
                                 activeStrokeId?.let { id ->
@@ -1399,6 +1631,7 @@ class NoteCanvasView @JvmOverloads constructor(
                             }
                             canvasLayer.setViewportGestureActive(false)
                             endGesture()
+                            fingerGestureSuppressed = true
                             if (listener?.onMultiFingerTap(triggeredCount) != true) {
                                 if (triggeredCount == 2) {
                                     undo()
@@ -1418,17 +1651,14 @@ class NoteCanvasView @JvmOverloads constructor(
                         activePointerId = event.getPointerId(newIndex)
                         lastTouchX = event.getX(newIndex)
                         lastTouchY = event.getY(newIndex)
+                        fingerPanSlopPassed = true
+                        pinchFocusInitialized = false
+                        initOrResetVelocityTracker()
                         gestureState = GestureState.PAN
                         canvasLayer.setViewportGestureActive(true)
                     }
                 } else if (upPointerId == activePointerId) {
-                    if (gestureState == GestureState.DRAW || gestureState == GestureState.ERASE ||
-                        gestureState == GestureState.SELECT_LASSO || gestureState == GestureState.SELECT_MOVE ||
-                        gestureState == GestureState.SELECT_RESIZE || gestureState == GestureState.SELECT_ROTATE
-                    ) {
-                        handleTouchUp(event)
-                        endGesture()
-                    } else if (gestureState == GestureState.PAN) {
+                    if (gestureState == GestureState.PAN) {
                         var nextIndex = -1
                         for (i in 0 until event.pointerCount) {
                             if (i != upIndex) {
@@ -1440,25 +1670,43 @@ class NoteCanvasView @JvmOverloads constructor(
                             activePointerId = event.getPointerId(nextIndex)
                             lastTouchX = event.getX(nextIndex)
                             lastTouchY = event.getY(nextIndex)
+                            fingerPanSlopPassed = true
+                            initOrResetVelocityTracker()
                         } else {
                             canvasLayer.setViewportGestureActive(false)
                             endGesture()
                         }
+                    } else {
+                        handleTouchUp(event)
+                        endGesture()
                     }
+                }
+
+                if (!isStylusActive) {
+                    feedScaleDetector(event)
                 }
             }
 
             MotionEvent.ACTION_UP -> {
+                if (!isStylusActive && fingerGestureSuppressed) {
+                    fingerGestureSuppressed = false
+                    resetScaleDetector(event)
+                    endGesture()
+                    return true
+                }
+                if (!isStylusActive && hasPalmSizedFingerOrUnknown(event)) {
+                    suppressContaminatedFingerGesture(event, rollback = true)
+                    fingerGestureSuppressed = false
+                    return true
+                }
+                if (!isStylusActive) {
+                    feedScaleDetector(event)
+                }
                 tapCandidate = false
                 velocityTracker?.addMovement(event)
                 handleTouchUp(event)
                 endGesture()
-            }
-
-            MotionEvent.ACTION_CANCEL -> {
-                tapCandidate = false
-                handleTouchCancel(event)
-                endGesture()
+                fingerGestureSuppressed = false
             }
         }
 
@@ -1488,10 +1736,7 @@ class NoteCanvasView @JvmOverloads constructor(
                     Tool.TEXT -> {
                         gestureState = GestureState.NONE
                     }
-                    Tool.PAN -> {
-                        gestureState = GestureState.PAN
-                        canvasLayer.setViewportGestureActive(true)
-                    }
+                    Tool.PAN -> startPan(event, true, toolType)
                     Tool.PEN, Tool.MARKER, Tool.HIGHLIGHTER -> {
                         startDrawing(event, pointerIndex, wx, wy)
                     }
@@ -1501,10 +1746,7 @@ class NoteCanvasView @JvmOverloads constructor(
             }
         } else {
             when (tool) {
-                Tool.PAN -> {
-                    gestureState = GestureState.PAN
-                    canvasLayer.setViewportGestureActive(true)
-                }
+                Tool.PAN -> startPan(event, false, toolType)
                 Tool.TEXT -> {
                     gestureState = GestureState.NONE
                 }
@@ -1512,32 +1754,28 @@ class NoteCanvasView @JvmOverloads constructor(
                     if (fingerDraws) {
                         startErasing(wx, wy)
                     } else {
-                        gestureState = GestureState.PAN
-                        canvasLayer.setViewportGestureActive(true)
+                        startPan(event, false, toolType)
                     }
                 }
                 Tool.PEN, Tool.MARKER, Tool.HIGHLIGHTER -> {
                     if (fingerDraws) {
                         startDrawing(event, pointerIndex, wx, wy)
                     } else {
-                        gestureState = GestureState.PAN
-                        canvasLayer.setViewportGestureActive(true)
+                        startPan(event, false, toolType)
                     }
                 }
                 Tool.SHAPE -> {
                     if (fingerDraws) {
                         startShape(wx, wy, sx, sy)
                     } else {
-                        gestureState = GestureState.PAN
-                        canvasLayer.setViewportGestureActive(true)
+                        startPan(event, false, toolType)
                     }
                 }
                 Tool.SELECT -> {
                     if (fingerDraws) {
                         startSelectTouch(sx, sy, wx, wy)
                     } else {
-                        gestureState = GestureState.PAN
-                        canvasLayer.setViewportGestureActive(true)
+                        startPan(event, false, toolType)
                     }
                 }
             }
@@ -1905,7 +2143,16 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     private fun switchToPinch(event: MotionEvent) {
-        hasUserMovedViewport = true
+        if (!viewportSnapshot.active) {
+            viewportSnapshot.capture(
+                eventTimeMs = event.eventTime,
+                scale = viewport.scale,
+                tx = viewport.tx,
+                ty = viewport.ty,
+                hasUserMovedViewport = hasUserMovedViewport
+            )
+        }
+        pinchFocusInitialized = false
         pendingDeleteTap = false
         pendingDuplicateTap = false
         pendingColorTap = false
@@ -2007,15 +2254,41 @@ class NoteCanvasView @JvmOverloads constructor(
                 if (pointerIndex >= 0) {
                     val sx = event.getX(pointerIndex)
                     val sy = event.getY(pointerIndex)
+                    if (!fingerPanSlopPassed) {
+                        val totalDx = sx - downTouchX
+                        val totalDy = sy - downTouchY
+                        val dist = hypot(totalDx.toDouble(), totalDy.toDouble()).toFloat()
+                        if (dist <= touchSlop) {
+                            return
+                        }
+                        fingerPanSlopPassed = true
+                        val excessScale = (dist - touchSlop) / dist
+                        val dx = totalDx * excessScale
+                        val dy = totalDy * excessScale
+                        lastTouchX = sx
+                        lastTouchY = sy
+                        canvasLayer.setViewportGestureActive(true)
+                        if (dx != 0f || dy != 0f) {
+                            viewportSnapshot.markMove(dx, dy)
+                            hasUserMovedViewport = true
+                            viewport.pan(dx, dy)
+                            clampViewportIfNeeded()
+                            notifyViewportChanged()
+                        }
+                        return
+                    }
                     val dx = sx - lastTouchX
                     val dy = sy - lastTouchY
                     lastTouchX = sx
                     lastTouchY = sy
 
-                    hasUserMovedViewport = true
-                    viewport.pan(dx, dy)
-                    clampViewportIfNeeded()
-                    notifyViewportChanged()
+                    if (dx != 0f || dy != 0f) {
+                        viewportSnapshot.markMove(dx, dy)
+                        hasUserMovedViewport = true
+                        viewport.pan(dx, dy)
+                        clampViewportIfNeeded()
+                        notifyViewportChanged()
+                    }
                 }
             }
 
@@ -2059,12 +2332,14 @@ class NoteCanvasView @JvmOverloads constructor(
             }
 
             GestureState.PAN -> {
-                val vt = velocityTracker
-                if (vt != null) {
-                    vt.computeCurrentVelocity(1000)
-                    val vx = vt.xVelocity.toInt()
-                    val vy = vt.yVelocity.toInt()
-                    startFling(vx, vy)
+                if (fingerPanSlopPassed) {
+                    val vt = velocityTracker
+                    if (vt != null && activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                        vt.computeCurrentVelocity(1000, maxFlingVelocity.toFloat())
+                        val vx = vt.getXVelocity(activePointerId).toInt()
+                        val vy = vt.getYVelocity(activePointerId).toInt()
+                        startFling(vx, vy)
+                    }
                 }
                 if (scroller.isFinished) {
                     canvasLayer.setViewportGestureActive(false)
@@ -2258,6 +2533,9 @@ class NoteCanvasView @JvmOverloads constructor(
         activePointerId = MotionEvent.INVALID_POINTER_ID
         isStylusActive = false
         isTemporaryEraser = false
+        fingerPanSlopPassed = false
+        pinchFocusInitialized = false
+        viewportSnapshot.clear()
         recycleVelocityTracker()
         if (pending != null) invalidate()
     }
@@ -3753,11 +4031,23 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     private fun startFling(vx: Int, vy: Int) {
+        val speed = hypot(vx.toDouble(), vy.toDouble())
+        if (speed < minFlingVelocity) return
+        val clampedVx: Int
+        val clampedVy: Int
+        if (speed > maxFlingVelocity && maxFlingVelocity > 0) {
+            val scale = maxFlingVelocity / speed
+            clampedVx = (vx * scale).toInt()
+            clampedVy = (vy * scale).toInt()
+        } else {
+            clampedVx = vx
+            clampedVy = vy
+        }
         commitPendingShape()
         cancelFling()
         lastTouchX = 0f
         lastTouchY = 0f
-        scroller.fling(0, 0, vx, vy, Int.MIN_VALUE, Int.MAX_VALUE, Int.MIN_VALUE, Int.MAX_VALUE)
+        scroller.fling(0, 0, clampedVx, clampedVy, Int.MIN_VALUE, Int.MAX_VALUE, Int.MIN_VALUE, Int.MAX_VALUE)
         if (!scroller.isFinished) {
             canvasLayer.setViewportGestureActive(true)
             postOnAnimation(flingRunnable)

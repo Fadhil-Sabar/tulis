@@ -6,19 +6,22 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Build
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import io.github.fadhil_sabar.tulis.canvas.NoteCanvasView
+import io.github.fadhil_sabar.tulis.canvas.PalmRejectionPolicy
 import io.github.fadhil_sabar.tulis.ink.StrokeItem
 import io.github.fadhil_sabar.tulis.model.ImageDraw
 import io.github.fadhil_sabar.tulis.model.ImageProvider
 import io.github.fadhil_sabar.tulis.model.PageContent
-import kotlin.math.abs
-import kotlin.math.max
+import kotlin.math.roundToInt
 
 private const val BOUNDS_ONLY_STROKE_COUNT = 3000
 private const val MIN_SEGMENT_PX_SQ = 0.5625f
+private val DEFAULT_VIEW_WORLD = WorldRect(-500f, -500f, 500f, 500f)
 
 class MinimapView @JvmOverloads constructor(
     context: Context,
@@ -26,7 +29,39 @@ class MinimapView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
+    private val canvasLayoutListener = View.OnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+        if (r - l != or - ol || b - t != ob - ot) {
+            refreshInternal(layoutChanged = true)
+        }
+    }
+
+    private var observedCanvasView: NoteCanvasView? = null
+
     var canvasView: NoteCanvasView? = null
+        set(value) {
+            if (field !== value) {
+                detachCanvasListener()
+                field = value
+                lastRevision = -1
+                lastPage = null
+                boundsPage = null
+                boundsRevision = -1
+                cachedContentWorld = null
+                currentProjection = null
+                lastStrokeCount = -1
+                lastStroke = null
+                lastTextCount = 0
+                lastImageCount = 0
+                if (isGestureActive) {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                }
+                clearGesture()
+                if (isAttachedToWindow) {
+                    attachCanvasListener()
+                }
+                refreshInternal(layoutChanged = true)
+            }
+        }
 
     var imageProvider: ImageProvider? = null
         set(value) {
@@ -49,15 +84,12 @@ class MinimapView @JvmOverloads constructor(
     )
 
     private val density = resources.displayMetrics.density
-    private val padPx = 6f * density
+    private val padPxInt = (6f * density).roundToInt()
+    private val touchSlopSq = ViewConfiguration.get(context).scaledTouchSlop.toFloat().let { it * it }
 
     private val contentBounds = RectF()
-    private val cachedContentBounds = RectF()
     private val strokeBounds = RectF()
-    private val worldMapRect = RectF()
-    private val cachedWorldMapRect = RectF()
     private val viewRect = RectF()
-    private val mapAreaRect = RectF()
     private val viewportMapRect = RectF()
 
     private val viewportFillPaint = Paint().apply {
@@ -101,17 +133,26 @@ class MinimapView @JvmOverloads constructor(
 
     private var cachedBitmap: Bitmap? = null
     private var cachedCanvas: Canvas? = null
+    private var currentProjection: MinimapProjection? = null
     private var lastRevision = -1
     private var lastPage: PageContent? = null
     private var boundsPage: PageContent? = null
     private var boundsRevision = -1
-    private var hasCachedContentBounds = false
+    private var cachedContentWorld: WorldRect? = null
     private val segmentBuf = FloatArray(4096)
     private var segmentCount = 0
     private var lastStrokeCount = -1
     private var lastStroke: StrokeItem? = null
     private var lastTextCount = 0
     private var lastImageCount = 0
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var gestureProjection: MinimapProjection? = null
+    private var downX = 0f
+    private var downY = 0f
+    private var hasDragged = false
+
+    private val isGestureActive: Boolean
+        get() = activePointerId != MotionEvent.INVALID_POINTER_ID
 
     init {
         background = bgDrawable
@@ -119,24 +160,99 @@ class MinimapView @JvmOverloads constructor(
         isFocusable = false
     }
 
+    private fun attachCanvasListener() {
+        val cv = canvasView ?: return
+        if (observedCanvasView === cv) return
+        detachCanvasListener()
+        cv.addOnLayoutChangeListener(canvasLayoutListener)
+        observedCanvasView = cv
+    }
+
+    private fun detachCanvasListener() {
+        observedCanvasView?.removeOnLayoutChangeListener(canvasLayoutListener)
+        observedCanvasView = null
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        attachCanvasListener()
+    }
+
+    override fun onDetachedFromWindow() {
+        detachCanvasListener()
+        if (isGestureActive) {
+            clearGesture()
+        }
+        super.onDetachedFromWindow()
+    }
+
     fun refresh() {
+        refreshInternal(layoutChanged = false)
+    }
+
+    private fun refreshInternal(layoutChanged: Boolean) {
+        if (isGestureActive) {
+            invalidate()
+            return
+        }
         val cv = canvasView ?: return
         val w = width
         val h = height
         if (w <= 0 || h <= 0) return
 
-        val mapW = w - 2f * padPx
-        val mapH = h - 2f * padPx
-        if (mapW <= 0f || mapH <= 0f) return
+        val mapW = w - 2 * padPxInt
+        val mapH = h - 2 * padPxInt
+        if (mapW <= 0 || mapH <= 0) return
 
-        calculateWorldBounds(cv, worldMapRect)
+        val cvW = cv.width
+        val cvH = cv.height
+        val viewWorld = if (cvW > 0 && cvH > 0) {
+            cv.viewport.visibleWorld(cvW, cvH, viewRect)
+            WorldRect(viewRect.left, viewRect.top, viewRect.right, viewRect.bottom)
+        } else {
+            DEFAULT_VIEW_WORLD
+        }
 
         val page = cv.getPage()
         val currentRev = page?.revision ?: 0
-        var needsRedraw = cachedBitmap == null ||
-                page !== lastPage ||
-                currentRev != lastRevision ||
-                hasWorldBoundsChangedSignificantly(cachedWorldMapRect, worldMapRect)
+        val pageChanged = page !== boundsPage
+        val oldContentWorld = cachedContentWorld
+        val newContentWorld = updateContentBounds(page, currentRev)
+        val contentShrank = oldContentWorld != null &&
+            (newContentWorld == null || !newContentWorld.contains(oldContentWorld))
+
+        val targetWorld = MinimapProjection.computeTargetWorldBounds(
+            previousWorld = currentProjection?.world,
+            contentBounds = newContentWorld,
+            viewportRect = viewWorld,
+            pageChanged = pageChanged,
+            contentShrank = contentShrank,
+            layoutChanged = layoutChanged
+        )
+
+        val prevProj = currentProjection
+        val projLeft = padPxInt.toFloat()
+        val projTop = padPxInt.toFloat()
+        val proj = if (
+            prevProj != null &&
+            prevProj.mapW == mapW &&
+            prevProj.mapH == mapH &&
+            prevProj.mapLeft == projLeft &&
+            prevProj.mapTop == projTop &&
+            prevProj.world == targetWorld
+        ) {
+            prevProj
+        } else {
+            MinimapProjection.create(targetWorld, projLeft, projTop, mapW, mapH) ?: return
+        }
+
+        val projectionChanged = prevProj !== proj
+        val bmp = cachedBitmap
+        val sizeChanged = bmp == null || bmp.width != mapW || bmp.height != mapH
+        var needsRedraw = sizeChanged ||
+            page !== lastPage ||
+            currentRev != lastRevision ||
+            projectionChanged
 
         if (!needsRedraw && pendingImageNames.isNotEmpty()) {
             val provider = imageProvider
@@ -150,14 +266,13 @@ class MinimapView @JvmOverloads constructor(
             }
         }
 
+        currentProjection = proj
+
         if (needsRedraw) {
-            val bmpW = mapW.toInt()
-            val bmpH = mapH.toInt()
-            if (page != null && canAppendStrokes(page, currentRev, bmpW, bmpH)) {
-                appendStrokes(page, bmpW, bmpH)
+            if (page != null && canAppendStrokes(page, currentRev, proj, projectionChanged)) {
+                appendStrokes(page, proj)
             } else {
-                updateCachedBitmap(cv, bmpW, bmpH, worldMapRect)
-                cachedWorldMapRect.set(worldMapRect)
+                updateCachedBitmap(cv, proj)
             }
             lastRevision = currentRev
             lastPage = page
@@ -167,45 +282,15 @@ class MinimapView @JvmOverloads constructor(
         invalidate()
     }
 
-    private fun hasWorldBoundsChangedSignificantly(old: RectF, new: RectF): Boolean {
-        if (old.isEmpty || new.isEmpty) return true
-        val dw = abs(new.width() - old.width()) / max(1f, old.width())
-        val dh = abs(new.height() - old.height()) / max(1f, old.height())
-        val dl = abs(new.left - old.left) / max(1f, old.width())
-        val dt = abs(new.top - old.top) / max(1f, old.height())
-        return dw > 0.02f || dh > 0.02f || dl > 0.02f || dt > 0.02f
-    }
-
-    private fun calculateWorldBounds(cv: NoteCanvasView, out: RectF) {
-        val cvW = cv.width
-        val cvH = cv.height
-        if (cvW > 0 && cvH > 0) {
-            cv.viewport.visibleWorld(cvW, cvH, viewRect)
-        } else {
-            viewRect.set(-500f, -500f, 500f, 500f)
+    private fun updateContentBounds(page: PageContent?, pageRevision: Int): WorldRect? {
+        if (page === boundsPage && pageRevision == boundsRevision) {
+            return cachedContentWorld
         }
-
-        val page = cv.getPage()
-        val pageRevision = page?.revision ?: 0
-        if (page !== boundsPage || pageRevision != boundsRevision) {
-            var hasContent = false
-            if (page != null) {
-                val strokes = page.strokes
-                val strokeCount = strokes.size
-                for (i in 0 until strokeCount) {
-                    if (strokes[i].worldBounds(strokeBounds)) {
-                        if (!hasContent) {
-                            contentBounds.set(strokeBounds)
-                            hasContent = true
-                        } else {
-                            contentBounds.union(strokeBounds)
-                        }
-                    }
-                }
-                val texts = page.texts
-                val textCount = texts.size
-                for (i in 0 until textCount) {
-                    texts[i].worldBounds(strokeBounds)
+        var hasContent = false
+        if (page != null) {
+            val strokes = page.strokes
+            for (i in 0 until strokes.size) {
+                if (strokes[i].worldBounds(strokeBounds)) {
                     if (!hasContent) {
                         contentBounds.set(strokeBounds)
                         hasContent = true
@@ -213,50 +298,52 @@ class MinimapView @JvmOverloads constructor(
                         contentBounds.union(strokeBounds)
                     }
                 }
-                val images = page.images
-                val imageCount = images.size
-                for (i in 0 until imageCount) {
-                    val img = images[i]
-                    if (img.w > 0f && img.h > 0f) {
-                        img.worldBounds(strokeBounds)
-                        if (!hasContent) {
-                            contentBounds.set(strokeBounds)
-                            hasContent = true
-                        } else {
-                            contentBounds.union(strokeBounds)
-                        }
+            }
+            val texts = page.texts
+            for (i in 0 until texts.size) {
+                texts[i].worldBounds(strokeBounds)
+                if (!hasContent) {
+                    contentBounds.set(strokeBounds)
+                    hasContent = true
+                } else {
+                    contentBounds.union(strokeBounds)
+                }
+            }
+            val images = page.images
+            for (i in 0 until images.size) {
+                val img = images[i]
+                if (img.w > 0f && img.h > 0f) {
+                    img.worldBounds(strokeBounds)
+                    if (!hasContent) {
+                        contentBounds.set(strokeBounds)
+                        hasContent = true
+                    } else {
+                        contentBounds.union(strokeBounds)
                     }
                 }
             }
-            hasCachedContentBounds = hasContent
-            if (hasContent) {
-                cachedContentBounds.set(contentBounds)
-            } else {
-                cachedContentBounds.setEmpty()
-            }
-            boundsPage = page
-            boundsRevision = pageRevision
         }
-
-        if (hasCachedContentBounds) {
-            contentBounds.set(cachedContentBounds)
-            out.set(contentBounds)
-            out.union(viewRect)
+        val result = if (hasContent) {
+            WorldRect(contentBounds.left, contentBounds.top, contentBounds.right, contentBounds.bottom)
         } else {
-            out.set(viewRect)
+            null
         }
-
-        val padW = out.width() * 0.10f
-        val padH = out.height() * 0.10f
-        val pad = max(20f, max(padW, padH))
-        out.inset(-pad, -pad)
+        cachedContentWorld = result
+        boundsPage = page
+        boundsRevision = pageRevision
+        return result
     }
 
-    private fun canAppendStrokes(page: PageContent, rev: Int, bmpW: Int, bmpH: Int): Boolean {
+    private fun canAppendStrokes(
+        page: PageContent,
+        rev: Int,
+        proj: MinimapProjection,
+        projectionChanged: Boolean
+    ): Boolean {
         if (page !== lastPage || lastStrokeCount < 0) return false
         val bmp = cachedBitmap ?: return false
-        if (bmp.width != bmpW || bmp.height != bmpH) return false
-        if (hasWorldBoundsChangedSignificantly(cachedWorldMapRect, worldMapRect)) return false
+        if (bmp.width != proj.mapW || bmp.height != proj.mapH) return false
+        if (projectionChanged) return false
         if (pendingImageNames.isNotEmpty()) return false
         val strokeCount = page.strokes.size
         if (strokeCount <= lastStrokeCount) return false
@@ -266,22 +353,25 @@ class MinimapView @JvmOverloads constructor(
         return (strokeCount > BOUNDS_ONLY_STROKE_COUNT) == (lastStrokeCount > BOUNDS_ONLY_STROKE_COUNT)
     }
 
-    private fun appendStrokes(page: PageContent, bmpW: Int, bmpH: Int) {
+    private fun appendStrokes(page: PageContent, proj: MinimapProjection) {
         val canvas = cachedCanvas ?: return
         val strokes = page.strokes
-        val world = cachedWorldMapRect
-        val rw = max(1f, world.width())
-        val rh = max(1f, world.height())
-        val scale = minOf(bmpW / rw, bmpH / rh)
-        val ox = (bmpW - rw * scale) * 0.5f - world.left * scale
-        val oy = (bmpH - rh * scale) * 0.5f - world.top * scale
-        drawStrokeRange(canvas, strokes, lastStrokeCount, strokes.size, strokes.size > BOUNDS_ONLY_STROKE_COUNT, scale, ox, oy)
+        drawStrokeRange(
+            canvas,
+            strokes,
+            lastStrokeCount,
+            strokes.size,
+            strokes.size > BOUNDS_ONLY_STROKE_COUNT,
+            proj
+        )
     }
 
     private fun recordDrawState(page: PageContent?) {
         if (page == null) {
             lastStrokeCount = -1
             lastStroke = null
+            lastTextCount = 0
+            lastImageCount = 0
             return
         }
         lastStrokeCount = page.strokes.size
@@ -296,29 +386,27 @@ class MinimapView @JvmOverloads constructor(
         from: Int,
         to: Int,
         boundsOnly: Boolean,
-        scale: Float,
-        ox: Float,
-        oy: Float
+        proj: MinimapProjection
     ) {
         for (i in from until to) {
             val stroke = strokes[i]
             if (!stroke.worldBounds(strokeBounds)) continue
             val pts = if (boundsOnly) null else stroke.worldPoints()
             if (pts == null || pts.size < 4) {
-                val l = strokeBounds.left * scale + ox
-                val t = strokeBounds.top * scale + oy
-                val r = strokeBounds.right * scale + ox
-                val b = strokeBounds.bottom * scale + oy
+                val l = proj.worldToBitmapX(strokeBounds.left)
+                val t = proj.worldToBitmapY(strokeBounds.top)
+                val r = proj.worldToBitmapX(strokeBounds.right)
+                val b = proj.worldToBitmapY(strokeBounds.bottom)
                 canvas.drawRect(l, t, r, b, strokePaint)
                 continue
             }
             val ptCount = pts.size
-            var px = pts[0] * scale + ox
-            var py = pts[1] * scale + oy
+            var px = proj.worldToBitmapX(pts[0])
+            var py = proj.worldToBitmapY(pts[1])
             var j = 2
             while (j < ptCount) {
-                val nx = pts[j] * scale + ox
-                val ny = pts[j + 1] * scale + oy
+                val nx = proj.worldToBitmapX(pts[j])
+                val ny = proj.worldToBitmapY(pts[j + 1])
                 val dx = nx - px
                 val dy = ny - py
                 if (j + 2 >= ptCount || dx * dx + dy * dy >= MIN_SEGMENT_PX_SQ) {
@@ -347,7 +435,9 @@ class MinimapView @JvmOverloads constructor(
         segmentCount = 0
     }
 
-    private fun updateCachedBitmap(cv: NoteCanvasView, bmpW: Int, bmpH: Int, world: RectF) {
+    private fun updateCachedBitmap(cv: NoteCanvasView, proj: MinimapProjection) {
+        val bmpW = proj.mapW
+        val bmpH = proj.mapH
         if (bmpW <= 0 || bmpH <= 0) return
         var bmp = cachedBitmap
         if (bmp == null || bmp.width != bmpW || bmp.height != bmpH) {
@@ -368,23 +458,15 @@ class MinimapView @JvmOverloads constructor(
         val images = page.images
         if (strokes.isEmpty() && texts.isEmpty() && images.isEmpty()) return
 
-        val rw = max(1f, world.width())
-        val rh = max(1f, world.height())
-        val scale = minOf(bmpW / rw, bmpH / rh)
-        val scaledW = rw * scale
-        val scaledH = rh * scale
-        val ox = (bmpW - scaledW) * 0.5f - world.left * scale
-        val oy = (bmpH - scaledH) * 0.5f - world.top * scale
-
         if (images.isNotEmpty()) {
-            worldToBitmapMatrix.setScale(scale, scale)
-            worldToBitmapMatrix.postTranslate(ox, oy)
+            worldToBitmapMatrix.setScale(proj.scale, proj.scale)
+            worldToBitmapMatrix.postTranslate(proj.bitmapOx, proj.bitmapOy)
             val activeProvider = if (imageProvider != null) trackingProvider else null
             ImageDraw.drawAll(
                 canvas,
                 images,
                 worldToBitmapMatrix,
-                scale,
+                proj.scale,
                 activeProvider,
                 imagePaint,
                 imagePlaceholderPaint,
@@ -392,108 +474,180 @@ class MinimapView @JvmOverloads constructor(
             )
         }
 
-        drawStrokeRange(canvas, strokes, 0, strokes.size, strokes.size > BOUNDS_ONLY_STROKE_COUNT, scale, ox, oy)
+        drawStrokeRange(canvas, strokes, 0, strokes.size, strokes.size > BOUNDS_ONLY_STROKE_COUNT, proj)
 
         val textCount = texts.size
         for (i in 0 until textCount) {
             val text = texts[i]
             text.worldBounds(strokeBounds)
-            val l = strokeBounds.left * scale + ox
-            val t = strokeBounds.top * scale + oy
-            val r = strokeBounds.right * scale + ox
-            val b = strokeBounds.bottom * scale + oy
+            val l = proj.worldToBitmapX(strokeBounds.left)
+            val t = proj.worldToBitmapY(strokeBounds.top)
+            val r = proj.worldToBitmapX(strokeBounds.right)
+            val b = proj.worldToBitmapY(strokeBounds.bottom)
             canvas.drawRect(l, t, r, b, textPaint)
         }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        refresh()
+        refreshInternal(layoutChanged = w != oldw || h != oldh)
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val cv = canvasView ?: return
-        val w = width
-        val h = height
-        if (w <= 0 || h <= 0) return
+        val proj = if (isGestureActive) gestureProjection else currentProjection
+        proj ?: return
 
-        val mapW = w - 2f * padPx
-        val mapH = h - 2f * padPx
-        if (mapW <= 0f || mapH <= 0f) return
+        val saveCount = canvas.save()
+        canvas.clipRect(proj.mapLeft, proj.mapTop, proj.mapRight, proj.mapBottom)
 
         cachedBitmap?.let { bmp ->
-            canvas.drawBitmap(bmp, padPx, padPx, null)
+            if (bmp.width == proj.mapW && bmp.height == proj.mapH) {
+                canvas.drawBitmap(bmp, proj.mapLeft, proj.mapTop, null)
+            }
         }
-
-        val world = cachedWorldMapRect
-        if (world.isEmpty) return
-
-        val rw = max(1f, world.width())
-        val rh = max(1f, world.height())
-        val scale = minOf(mapW / rw, mapH / rh)
-        val scaledW = rw * scale
-        val scaledH = rh * scale
-        val ox = padPx + (mapW - scaledW) * 0.5f - world.left * scale
-        val oy = padPx + (mapH - scaledH) * 0.5f - world.top * scale
 
         val cvW = cv.width
         val cvH = cv.height
         if (cvW > 0 && cvH > 0) {
             cv.viewport.visibleWorld(cvW, cvH, viewRect)
         } else {
-            viewRect.set(world)
+            viewRect.set(proj.world.left, proj.world.top, proj.world.right, proj.world.bottom)
         }
 
-        val vl = viewRect.left * scale + ox
-        val vt = viewRect.top * scale + oy
-        val vr = viewRect.right * scale + ox
-        val vb = viewRect.bottom * scale + oy
-        viewportMapRect.set(vl, vt, vr, vb)
+        viewportMapRect.set(
+            proj.worldToViewX(viewRect.left),
+            proj.worldToViewY(viewRect.top),
+            proj.worldToViewX(viewRect.right),
+            proj.worldToViewY(viewRect.bottom)
+        )
 
         canvas.drawRect(viewportMapRect, viewportFillPaint)
         canvas.drawRect(viewportMapRect, viewportStrokePaint)
+        canvas.restoreToCount(saveCount)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val cv = canvasView ?: return super.onTouchEvent(event)
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+            MotionEvent.ACTION_DOWN -> {
+                val idx = event.actionIndex
+                if (cv.shouldRejectPalm(event, idx)) {
+                    return false
+                }
+                if (isGestureActive) {
+                    endGesture()
+                }
+                val proj = currentProjection ?: return false
+                activePointerId = event.getPointerId(idx)
+                gestureProjection = proj
+                downX = event.getX(idx)
+                downY = event.getY(idx)
+                hasDragged = false
                 parent?.requestDisallowInterceptTouchEvent(true)
-                handleTouchAt(event.x, event.y, cv)
                 return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                parent?.requestDisallowInterceptTouchEvent(false)
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (!isGestureActive) return false
+                val activeIdx = event.findPointerIndex(activePointerId)
+                if (activeIdx < 0 || cv.shouldRejectPalm(event, activeIdx)) {
+                    endGesture()
+                }
                 return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!isGestureActive) return false
+                val idx = event.findPointerIndex(activePointerId)
+                if (idx < 0 || cv.shouldRejectPalm(event, idx)) {
+                    endGesture()
+                    return true
+                }
+                val proj = gestureProjection ?: run {
+                    endGesture()
+                    return true
+                }
+                val x = event.getX(idx)
+                val y = event.getY(idx)
+                if (!hasDragged) {
+                    val dx = x - downX
+                    val dy = y - downY
+                    if (dx * dx + dy * dy > touchSlopSq) {
+                        hasDragged = true
+                    }
+                }
+                if (hasDragged) {
+                    handleTouchAt(x, y, cv, proj)
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (!isGestureActive) return false
+                val actionIdx = event.actionIndex
+                val upId = event.getPointerId(actionIdx)
+                val activeIdx = event.findPointerIndex(activePointerId)
+                if (upId == activePointerId) {
+                    if (!isCanceled(event) && !hasDragged && !cv.shouldRejectPalm(event, actionIdx)) {
+                        gestureProjection?.let {
+                            handleTouchAt(event.getX(actionIdx), event.getY(actionIdx), cv, it)
+                        }
+                    }
+                    endGesture()
+                } else if (
+                    activeIdx < 0 ||
+                    cv.shouldRejectPalm(event, activeIdx) ||
+                    (isCanceled(event) &&
+                        PalmRejectionPolicy.isFingerOrUnknownTool(event.getToolType(actionIdx)) &&
+                        PalmRejectionPolicy.isFingerOrUnknownTool(event.getToolType(activeIdx)))
+                ) {
+                    endGesture()
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!isGestureActive) return super.onTouchEvent(event)
+                val idx = event.findPointerIndex(activePointerId)
+                if (!isCanceled(event) && !hasDragged && idx >= 0 && !cv.shouldRejectPalm(event, idx)) {
+                    gestureProjection?.let {
+                        handleTouchAt(event.getX(idx), event.getY(idx), cv, it)
+                    }
+                }
+                endGesture()
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (isGestureActive) {
+                    endGesture()
+                    return true
+                }
+                return super.onTouchEvent(event)
             }
         }
         return super.onTouchEvent(event)
     }
 
-    private fun handleTouchAt(x: Float, y: Float, cv: NoteCanvasView) {
-        val w = width
-        val h = height
-        val mapW = w - 2f * padPx
-        val mapH = h - 2f * padPx
-        if (mapW <= 0f || mapH <= 0f) return
+    private fun isCanceled(event: MotionEvent): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && (event.flags and MotionEvent.FLAG_CANCELED) != 0
 
-        val world = cachedWorldMapRect
-        if (world.isEmpty) return
+    private fun clearGesture() {
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        gestureProjection = null
+        hasDragged = false
+    }
 
-        val rw = max(1f, world.width())
-        val rh = max(1f, world.height())
-        val scale = minOf(mapW / rw, mapH / rh)
-        if (scale <= 0f) return
+    private fun endGesture() {
+        val wasActive = isGestureActive
+        clearGesture()
+        parent?.requestDisallowInterceptTouchEvent(false)
+        if (wasActive) {
+            refresh()
+        }
+    }
 
-        val scaledW = rw * scale
-        val scaledH = rh * scale
-        val ox = padPx + (mapW - scaledW) * 0.5f - world.left * scale
-        val oy = padPx + (mapH - scaledH) * 0.5f - world.top * scale
-
-        val wx = (x - ox) / scale
-        val wy = (y - oy) / scale
-
+    private fun handleTouchAt(x: Float, y: Float, cv: NoteCanvasView, proj: MinimapProjection) {
+        val wx = proj.viewToClampedWorldX(x)
+        val wy = proj.viewToClampedWorldY(y)
+        if (!wx.isFinite() || !wy.isFinite()) return
         cv.centerWorldOn(wx, wy)
     }
 }
