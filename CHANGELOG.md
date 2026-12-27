@@ -4,6 +4,8 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-27
+
 ### Diperbaiki
 - Peta mini pada kanvas tak terbatas tidak lagi bergeser liar saat ditekan atau diseret, tetap terpotong di dalam bingkai, dan ikut diperbarui saat tombol Pusatkan, reset zoom, atau ukuran kanvas berubah.
 - Sentuhan telapak tangan saat menulis dengan stylus tidak lagi ikut menggeser peta mini atau mengganggu gestur kanvas.
@@ -92,7 +94,8 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan
 - Publikasi catatan sebagai `.md` dan PNG ke vault, ganti nama catatan, penyelesaian konflik
 - Pulihkan notebook dari vault dan hapus dari vault
 
-[Unreleased]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Fadhil-Sabar/tulis/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Fadhil-Sabar/tulis/compare/v0.4.1...v0.5.0
